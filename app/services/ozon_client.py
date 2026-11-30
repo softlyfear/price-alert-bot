@@ -5,6 +5,7 @@ Track cardPrice when available, otherwise price; values are in kopecks.
 """
 
 import asyncio
+import json
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -35,6 +36,7 @@ from app.services.socks_relay import SocksProxy
 _HEADING = "webProductHeading"
 _PRICE = "webPrice"
 _SKU = "webDetailSKU"
+_CART = "webAddToCart"
 
 
 class _WidgetProblem(Enum):
@@ -54,6 +56,85 @@ def _select_widget_state(
             return _WidgetProblem.ambiguous
         found = state
     return _WidgetProblem.missing if found is None else found
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    state = dict(pairs)
+    if len(state) != len(pairs):
+        raise ValueError("duplicate JSON member")
+    return state
+
+
+def _reject_json_constant(_value: str) -> None:
+    raise ValueError("non-JSON constant")
+
+
+def _matches_subscription_sku(value: object, article: int) -> bool:
+    if type(value) is int:
+        return value == article
+    return value == str(article)
+
+
+def _confirms_stock_subscription(raw: str, article: int) -> bool:
+    try:
+        state: object = json.loads(
+            raw,
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant,
+        )
+    except ValueError, RecursionError:
+        return False
+
+    match state:
+        case {
+            "firstButton": {
+                "sku": button_sku,
+                "toCart": {
+                    "action": {
+                        "behavior": "BEHAVIOR_TYPE_SUBSCRIBE",
+                        "id": "subscribeToStock",
+                        "params": {"sku": action_sku},
+                    }
+                },
+            }
+        }:
+            return _matches_subscription_sku(
+                button_sku, article
+            ) and _matches_subscription_sku(action_sku, article)
+        case _:
+            return False
+
+
+def _has_stock_subscription(widget_states: dict[str, str], article: int) -> bool:
+    found = False
+    for key, state in widget_states.items():
+        if key.partition("-")[0] != _CART:
+            continue
+        if not _confirms_stock_subscription(state, article):
+            return False
+        found = True
+    return found
+
+
+class _JsonObjectPairs(list[tuple[str, object]]):
+    """Preserve duplicate names without confusing objects with JSON arrays."""
+
+
+def _has_unique_stock_widget_keys(body: bytes) -> bool:
+    # The validated mapping has already discarded repeated JSON member names.
+    try:
+        root: object = json.loads(body, object_pairs_hook=_JsonObjectPairs)
+    except ValueError, RecursionError:
+        return False
+    if not isinstance(root, _JsonObjectPairs):
+        return False
+
+    widget_states = [value for key, value in root if key == "widgetStates"]
+    if len(widget_states) != 1 or not isinstance(widget_states[0], _JsonObjectPairs):
+        return False
+
+    cart_keys = [key for key, _ in widget_states[0] if key.partition("-")[0] == _CART]
+    return len(cart_keys) == len(set(cart_keys))
 
 
 class _BodyTooLarge(Exception):
@@ -322,6 +403,8 @@ class OzonClient(BaseMarketplaceClient):
             selected: dict[str, str] = {}
             for component in (_HEADING, _PRICE, _SKU):
                 state = _select_widget_state(states, component)
+                if component == _PRICE and state is _WidgetProblem.missing:
+                    continue
                 if isinstance(state, _WidgetProblem):
                     detail = f"{component} {state.value}"
                     logger.error(f"Ozon article {article}: {detail}")
@@ -331,7 +414,7 @@ class OzonClient(BaseMarketplaceClient):
                     )
                 selected[component] = state
             heading_raw = selected[_HEADING]
-            price_raw = selected[_PRICE]
+            price_raw = selected.get(_PRICE)
             sku_raw = selected[_SKU]
 
             sku = OzonDetailSkuState.model_validate_json(sku_raw)
@@ -342,19 +425,43 @@ class OzonClient(BaseMarketplaceClient):
                     detail="article mismatch",
                 )
 
-            price = OzonPriceState.model_validate_json(price_raw)
-            if not price.is_available:
-                logger.error(
-                    f"Ozon article {article}: isAvailable is false (unobserved)"
-                )
-                return MarketplaceFetchFailure(
-                    reason=FetchFailureReason.bad_payload,
-                    detail="isAvailable is false",
-                )
+            if price_raw is not None:
+                price = OzonPriceState.model_validate_json(price_raw)
+                if price.is_available:
+                    heading = OzonProductHeadingState.model_validate_json(heading_raw)
+                    tracked = (
+                        price.card_price
+                        if price.card_price is not None
+                        else price.price
+                    )
+                    return MarketplaceProductData(name=heading.title, price=tracked)
 
-            heading = OzonProductHeadingState.model_validate_json(heading_raw)
-            tracked = price.card_price if price.card_price is not None else price.price
-            return MarketplaceProductData(name=heading.title, price=tracked)
+            if _has_stock_subscription(states, article):
+                heading = OzonProductHeadingState.model_validate_json(heading_raw)
+                # The failure schema caps the name but does not require its minimum.
+                if len(heading.title) >= 2:
+                    detail = "stock subscription confirmed"
+                    result = MarketplaceFetchFailure(
+                        reason=FetchFailureReason.out_of_stock,
+                        detail=detail,
+                        product_name=heading.title,
+                    )
+                    if _has_unique_stock_widget_keys(body):
+                        logger.info(
+                            f"Ozon article {article}: {detail} ({result.reason})"
+                        )
+                        return result
+
+            if price_raw is None:
+                detail = f"{_PRICE} missing"
+                logger.error(f"Ozon article {article}: {detail}")
+            else:
+                detail = "isAvailable is false"
+                logger.error(f"Ozon article {article}: {detail} (unobserved)")
+            return MarketplaceFetchFailure(
+                reason=FetchFailureReason.bad_payload,
+                detail=detail,
+            )
         except ValidationError as e:
             # Validation errors may contain the upstream input.
             logger.error(f"Bad payload for Ozon article {article}: {type(e).__name__}")

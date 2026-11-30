@@ -1,5 +1,6 @@
 """Persisted stock and price transitions as seen on the list and card."""
 
+import json
 from collections.abc import AsyncIterator
 from datetime import UTC
 from datetime import datetime
@@ -31,8 +32,12 @@ from app.schemas.marketplace import MarketplaceFetchFailure
 from app.schemas.marketplace import MarketplaceProductData
 from app.services.base_client import BaseMarketplaceClient
 from app.services.notification import NotificationService
+from app.services.ozon_client import OzonClient
+from app.services.ozon_client import OzonReply
 from app.services.price_service import PriceService
 from app.services.tracking import TrackingService
+from tests.unit.ozon_stubs import FakeOzonSession
+from tests.unit.ozon_stubs import StubOzonAccess
 
 _USER = 42
 _ARTICLE = 123
@@ -57,6 +62,16 @@ async def sessions(
 
 def _reject_http(request: httpx.Request) -> httpx.Response:
     raise AssertionError(f"Unexpected HTTP request: {request.method}")
+
+
+@pytest.fixture(scope="module")
+def ozon_subscription_body() -> bytes:
+    return (
+        Path(__file__).resolve().parents[2]
+        / "fixtures"
+        / "ozon"
+        / "entrypoint_subscribe_synthetic.json"
+    ).read_bytes()
 
 
 @pytest.mark.asyncio
@@ -179,4 +194,131 @@ async def test_list_replaces_the_old_price_with_stock_status_then_shows_the_new_
         call([_ARTICLE]),
         call([_ARTICLE]),
     ]
+    notification.send_alert.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ozon_subscription_and_price_recovery_update_the_same_list_entry(
+    sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    ozon_subscription_body: bytes,
+) -> None:
+    article = 1
+    title = "Учебный термос"
+    available = json.loads(ozon_subscription_body)
+    available["widgetStates"]["webPrice-synthetic-restored"] = json.dumps(
+        {"isAvailable": True, "price": "789\u2009₽", "cardPrice": "739\u2009₽"}
+    )
+    transport = FakeOzonSession(
+        OzonReply(200, ozon_subscription_body),
+        OzonReply(200, json.dumps(available).encode()),
+    )
+    access = StubOzonAccess()
+    client = OzonClient(transport, access)
+    notification = AsyncMock(spec=NotificationService)
+
+    screen_clock = MagicMock(spec=datetime)
+    screen_clock.now.return_value = _SCREEN_TIME
+    monkeypatch.setattr(list_module, "datetime", screen_clock)
+    price_clock = MagicMock(spec=datetime)
+    monkeypatch.setattr(price_module, "datetime", price_clock)
+
+    def client_for(
+        marketplace: Marketplace, _http: httpx.AsyncClient
+    ) -> BaseMarketplaceClient:
+        assert marketplace is Marketplace.ozon
+        return client
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_reject_http)) as http:
+        prices = PriceService(
+            notification,
+            ProductRepository,
+            AlertRepository,
+            UserRepository,
+            client_for,
+            http,
+            0,
+        )
+
+        def tracking(session: AsyncSession) -> TrackingService:
+            return TrackingService(session, http, client_for, 50)
+
+        async with sessions() as session:
+            alert = await tracking(session).add_tracking(
+                _USER,
+                Marketplace.ozon,
+                article,
+                title,
+                62_000,
+                50_000,
+                price_fetched_at=_INITIAL,
+            )
+            product_id = alert.product_id
+            await session.commit()
+
+        async with sessions() as session:
+            text, keyboard = await list_module._list_screen(
+                tracking(session), _USER, _ZONE, 900
+            )
+            assert text == f"Вы следите за товарами: 1.\nЦены на 11:15\n{_DISCLAIMER}"
+            button = keyboard.inline_keyboard[0][0]
+            assert (button.text, button.callback_data) == (
+                "🕓 · 620\u00a0₽ · Учебный термос",
+                f"pcard:{product_id}",
+            )
+
+        async def check(received_at: datetime) -> FetchFailureReason | None:
+            price_clock.now.return_value = received_at
+            results = await prices.fetch_prices(Marketplace.ozon, [article])
+            assert list(results) == [article]
+            price_clock.now.return_value = received_at + timedelta(minutes=1)
+            async with sessions() as session:
+                reason = await prices.apply_result(
+                    product_id, results[article], session
+                )
+                await session.commit()
+                return reason
+
+        assert await check(_OUTAGE) is FetchFailureReason.out_of_stock
+        async with sessions() as session:
+            service = tracking(session)
+            card = await service.get_product_card(_USER, product_id)
+            assert card is not None
+            assert card.product.last_failure is ProductFailure.out_of_stock
+            assert card.product.current_price == 62_000
+            assert card.product.price_fetched_at == _INITIAL
+            text, keyboard = await list_module._list_screen(service, _USER, _ZONE, 900)
+            assert text == "Вы следите за товарами: 1."
+            button = keyboard.inline_keyboard[0][0]
+            assert (button.text, button.callback_data) == (
+                "Нет в наличии · Учебный термос",
+                f"pcard:{product_id}",
+            )
+
+        assert await check(_RECOVERY) is None
+        async with sessions() as session:
+            service = tracking(session)
+            page = await service.list_page(_USER, 1)
+            assert len(page.products) == 1
+            saved = page.products[0]
+            assert saved.id == product_id
+            assert saved.last_failure is None
+            assert saved.current_price == 73_900
+            assert saved.price_fetched_at == _RECOVERY
+            text, keyboard = await list_module._list_screen(service, _USER, _ZONE, 900)
+            assert text == f"Вы следите за товарами: 1.\nЦены на 11:50\n{_DISCLAIMER}"
+            button = keyboard.inline_keyboard[0][0]
+            assert (button.text, button.callback_data) == (
+                "739\u00a0₽ · Учебный термос",
+                f"pcard:{product_id}",
+            )
+
+    assert [(url, params) for url, params, *_ in transport.requests] == [
+        (
+            "https://www.ozon.ru/api/entrypoint-api.bx/page/json/v2",
+            {"url": "/product/1/"},
+        )
+    ] * 2
+    assert access.get_calls == 2
+    assert access.invalidated == []
     notification.send_alert.assert_not_awaited()

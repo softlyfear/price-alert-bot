@@ -1,0 +1,7 @@
+{
+  "widgetStates": {
+    "webProductHeading-synthetic-heading": "{\"title\":\"Учебный термос\"}",
+    "webDetailSKU-synthetic-sku": "{\"copyText\":\"1\"}",
+    "webAddToCart-synthetic-cart": "{\"firstButton\":{\"sku\":1,\"toCart\":{\"action\":{\"behavior\":\"BEHAVIOR_TYPE_SUBSCRIBE\",\"id\":\"subscribeToStock\",\"params\":{\"sku\":\"1\"}}}}}"
+  }
+}

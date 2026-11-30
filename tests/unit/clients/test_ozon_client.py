@@ -22,6 +22,7 @@ import asyncio
 import json
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import NamedTuple
@@ -30,6 +31,8 @@ import pytest
 from curl_cffi.requests.exceptions import ConnectionError as CurlConnectionError
 from curl_cffi.requests.exceptions import ProxyError
 from loguru import logger
+
+import app.services.ozon_client as ozon_module
 
 if TYPE_CHECKING:
     from loguru import Message
@@ -278,6 +281,7 @@ async def test_status_cell_gives_the_outcome_request_count_and_invalidations(
     assert run.result == MarketplaceFetchFailure(reason=cell.reason, detail=cell.detail)
     assert len(run.session.requests) == cell.requests
     assert len(run.access.invalidated) == cell.invalidations
+    assert run.access.get_calls == cell.requests
 
 
 @pytest.mark.asyncio
@@ -423,6 +427,7 @@ async def test_curl_errors_are_transport_error_named_by_class(
     assert "SECRET-EXC-MARKER" not in run.records[0]["message"]
     assert run.access.invalidated == []
     assert len(run.session.requests) == 1
+    assert run.access.get_calls == 1
 
 
 @pytest.mark.asyncio
@@ -663,3 +668,555 @@ async def test_missing_widget_is_named_in_detail_and_log_without_ids(
     assert [r["level"].name for r in records] == ["ERROR"]
     assert detail in records[0]["message"]
     assert "3121879" not in records[0]["message"]
+
+
+# --- stock subscription (PAB-147) ------------------------------------------
+
+
+_STOCK_ARTICLE = 1  # True must not match, even though True == 1 in Python.
+_STOCK_NAME = "Учебный термос"
+_STOCK_HEADING = "webProductHeading-synthetic-heading"
+_STOCK_SKU = "webDetailSKU-synthetic-sku"
+_STOCK_CART = "webAddToCart-synthetic-cart"
+_STOCK_PRICE = "webPrice-synthetic-price"
+_STOCK_FIXTURE = _FIXTURE_PATH.with_name("entrypoint_subscribe_synthetic.json")
+_BUTTON = ("firstButton",)
+_ACTION = (*_BUTTON, "toCart", "action")
+_ABSENT = object()
+
+
+@pytest.fixture
+def stock_states() -> dict[str, str]:
+    states: dict[str, str] = json.loads(_STOCK_FIXTURE.read_bytes())["widgetStates"]
+    return states
+
+
+def _edit_subscription(raw: str, path: tuple[str, ...], value: object = _ABSENT) -> str:
+    state = json.loads(raw)
+    target = state
+    for key in path[:-1]:
+        target = target[key]
+    if value is _ABSENT:
+        del target[path[-1]]
+    else:
+        target[path[-1]] = value
+    return json.dumps(state)
+
+
+def _stock_body(states: dict[str, str]) -> bytes:
+    return json.dumps({"widgetStates": states}).encode()
+
+
+def _raw_json_object(*pairs: tuple[str, bytes]) -> bytes:
+    return (
+        b"{"
+        + b",".join(json.dumps(key).encode() + b":" + value for key, value in pairs)
+        + b"}"
+    )
+
+
+def _stock_body_with_repeated_cart(
+    states: dict[str, str], first: str, second: str
+) -> bytes:
+    widget_pairs = [
+        (key, json.dumps(value).encode())
+        for key, value in [*states.items(), (_STOCK_CART, first), (_STOCK_CART, second)]
+    ]
+    return _raw_json_object(("widgetStates", _raw_json_object(*widget_pairs)))
+
+
+async def _run_stock(body: bytes) -> _Run:
+    run = await _run(_ok(body), article=_STOCK_ARTICLE)
+    assert run.session.requests == [
+        (_URL, {"url": "/product/1/"}, make_access(1), 10.0, 4_194_304)
+    ]
+    assert run.access.get_calls == 1
+    assert run.access.invalidated == []
+    return run
+
+
+def _assert_out_of_stock(result: MarketplaceFetchResult, name: str) -> None:
+    assert isinstance(result, MarketplaceFetchFailure)
+    assert result.reason is FetchFailureReason.out_of_stock
+    assert result.product_name == name
+
+
+def _assert_stock_bad_payload(result: MarketplaceFetchResult) -> None:
+    assert isinstance(result, MarketplaceFetchFailure)
+    assert result.reason is FetchFailureReason.bad_payload
+    assert result.product_name is None
+
+
+@pytest.mark.asyncio
+async def test_one_subscription_state_confirms_absence_without_price() -> None:
+    run = await _run_stock(_STOCK_FIXTURE.read_bytes())
+
+    _assert_out_of_stock(run.result, _STOCK_NAME)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("renamed_and_reordered", [False, True])
+async def test_agreeing_cart_states_confirm_absence_independent_of_suffix_and_order(
+    stock_states: dict[str, str], renamed_and_reordered: bool
+) -> None:
+    first = stock_states.pop(_STOCK_CART)
+    other = _edit_subscription(first, (*_BUTTON, "sku"), "1")
+    other = _edit_subscription(other, (*_ACTION, "params", "sku"), 1)
+    if renamed_and_reordered:
+        stock_states.update({"webAddToCart-beta": other, "webAddToCart-alpha": first})
+    else:
+        stock_states.update({_STOCK_CART: first, "webAddToCart-other": other})
+    stock_states["webAddToCartCompact-synthetic-prefix-trap"] = "{"
+    stock_states["webPriceDecreasedCompact-synthetic-prefix-trap"] = "{"
+
+    run = await _run_stock(_stock_body(stock_states))
+
+    _assert_out_of_stock(run.result, _STOCK_NAME)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("title", "valid"),
+    [
+        pytest.param("Ч", False, id="one-character"),
+        pytest.param("Ча", True, id="minimum-length"),
+        pytest.param("Т" * 150, True, id="maximum-length"),
+        pytest.param("Т" * 151, False, id="too-long"),
+    ],
+)
+async def test_subscription_requires_a_valid_product_name_length(
+    stock_states: dict[str, str], title: str, valid: bool
+) -> None:
+    stock_states[_STOCK_HEADING] = json.dumps({"title": title})
+    run = await _run_stock(_stock_body(stock_states))
+
+    if valid:
+        _assert_out_of_stock(run.result, title)
+    else:
+        _assert_stock_bad_payload(run.result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_subscription", [True, False])
+async def test_false_availability_needs_a_confirmed_subscription(
+    stock_states: dict[str, str], has_subscription: bool
+) -> None:
+    stock_states[_STOCK_PRICE] = json.dumps(
+        {"isAvailable": False, "price": "659\u2009₽"}
+    )
+    if not has_subscription:
+        del stock_states[_STOCK_CART]
+    run = await _run_stock(_stock_body(stock_states))
+
+    if has_subscription:
+        _assert_out_of_stock(run.result, _STOCK_NAME)
+    else:
+        assert run.result == _failure(
+            FetchFailureReason.bad_payload, "isAvailable is false"
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("card_price", "expected"),
+    [
+        pytest.param("599\u2009₽", 59_900, id="card"),
+        pytest.param(None, 65_900, id="regular-if-card-absent"),
+        pytest.param("по запросу", 65_900, id="regular-if-card-unusable"),
+    ],
+)
+async def test_available_price_takes_priority_over_confirmed_subscription(
+    stock_states: dict[str, str], card_price: str | None, expected: int
+) -> None:
+    price: dict[str, bool | str] = {"isAvailable": True, "price": "659\u2009₽"}
+    if card_price is not None:
+        price["cardPrice"] = card_price
+    stock_states[_STOCK_PRICE] = json.dumps(price)
+    run = await _run_stock(_stock_body(stock_states))
+
+    assert run.result == MarketplaceProductData(name=_STOCK_NAME, price=expected)
+
+
+@pytest.mark.asyncio
+async def test_available_price_is_independent_of_malformed_cart(
+    stock_states: dict[str, str],
+) -> None:
+    stock_states[_STOCK_CART] = "{"
+    stock_states[_STOCK_PRICE] = '{"isAvailable":true,"price":"659\\u2009₽"}'
+
+    run = await _run_stock(_stock_body(stock_states))
+
+    assert run.result == MarketplaceProductData(name=_STOCK_NAME, price=65_900)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("price_widgets", "detail"),
+    [
+        pytest.param(
+            {_STOCK_PRICE: '{"isAvailable":false,"price":"не цена"}'},
+            "ValidationError",
+            id="invalid-price-with-false",
+        ),
+        pytest.param(
+            {
+                _STOCK_PRICE: '{"isAvailable":false,"price":"659\\u2009₽"}',
+                "webPrice-extra": '{"isAvailable":false,"price":"659\\u2009₽"}',
+            },
+            "webPrice ambiguous",
+            id="duplicated-price",
+        ),
+    ],
+)
+async def test_subscription_does_not_override_invalid_or_ambiguous_price(
+    stock_states: dict[str, str], price_widgets: dict[str, str], detail: str
+) -> None:
+    stock_states.update(price_widgets)
+
+    run = await _run_stock(_stock_body(stock_states))
+
+    assert run.result == _failure(FetchFailureReason.bad_payload, detail)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "replacement", "detail"),
+    [
+        pytest.param(_STOCK_SKU, {}, "webDetailSKU missing", id="no-sku"),
+        pytest.param(
+            _STOCK_SKU,
+            {
+                _STOCK_SKU: '{"copyText":"1"}',
+                "webDetailSKU-extra": '{"copyText":"1"}',
+            },
+            "webDetailSKU ambiguous",
+            id="ambiguous-sku",
+        ),
+        pytest.param(
+            _STOCK_SKU,
+            {_STOCK_SKU: '{"copyText":"2"}'},
+            "article mismatch",
+            id="foreign-sku",
+        ),
+        pytest.param(_STOCK_HEADING, {}, "webProductHeading missing", id="no-heading"),
+        pytest.param(
+            _STOCK_HEADING,
+            {_STOCK_HEADING: '{"title":42}'},
+            "ValidationError",
+            id="invalid-heading",
+        ),
+        pytest.param(
+            _STOCK_HEADING,
+            {
+                _STOCK_HEADING: '{"title":"Чай"}',
+                "webProductHeading-extra": '{"title":"Чай"}',
+            },
+            "webProductHeading ambiguous",
+            id="ambiguous-heading",
+        ),
+        pytest.param(_STOCK_CART, {}, "webPrice missing", id="no-cart"),
+    ],
+)
+async def test_subscription_requires_exact_components_and_confirmed_identity(
+    stock_states: dict[str, str], key: str, replacement: dict[str, str], detail: str
+) -> None:
+    del stock_states[key]
+    stock_states.update(replacement)
+
+    run = await _run_stock(_stock_body(stock_states))
+
+    assert run.result == _failure(FetchFailureReason.bad_payload, detail)
+
+
+@pytest.mark.asyncio
+async def test_subscription_on_a_similarly_named_widget_is_not_evidence(
+    stock_states: dict[str, str],
+) -> None:
+    stock_states["webAddToCartCompact-synthetic"] = stock_states.pop(_STOCK_CART)
+
+    run = await _run_stock(_stock_body(stock_states))
+
+    _assert_stock_bad_payload(run.result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [(*_BUTTON, "sku"), (*_ACTION, "params", "sku")],
+    ids=["button-sku", "action-sku"],
+)
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(_ABSENT, id="missing"),
+        pytest.param(2, id="foreign-integer"),
+        pytest.param("2", id="foreign-string"),
+        pytest.param(True, id="boolean"),
+        pytest.param(1.0, id="integral-float"),
+        pytest.param(1.25, id="fraction"),
+        pytest.param(" 1 ", id="spaces"),
+        pytest.param("01", id="leading-zero"),
+    ],
+)
+async def test_each_subscription_sku_independently_requires_an_exact_match(
+    stock_states: dict[str, str], path: tuple[str, ...], value: object
+) -> None:
+    stock_states[_STOCK_CART] = _edit_subscription(
+        stock_states[_STOCK_CART], path, value
+    )
+    run = await _run_stock(_stock_body(stock_states))
+
+    _assert_stock_bad_payload(run.result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "exact", "changed"),
+    [
+        ("behavior", "BEHAVIOR_TYPE_SUBSCRIBE", "behavior_type_subscribe"),
+        ("id", "subscribeToStock", "subscribeToStockExtra"),
+    ],
+)
+@pytest.mark.parametrize("edit", ["missing", "changed", "moved"])
+async def test_subscription_markers_must_be_exact_and_inside_the_same_action(
+    stock_states: dict[str, str], field: str, exact: str, changed: str, edit: str
+) -> None:
+    raw = stock_states[_STOCK_CART]
+    if edit == "changed":
+        raw = _edit_subscription(raw, (*_ACTION, field), changed)
+    else:
+        raw = _edit_subscription(raw, (*_ACTION, field))
+        if edit == "moved":
+            raw = _edit_subscription(raw, (*_BUTTON, "toCart", field), exact)
+    stock_states[_STOCK_CART] = raw
+
+    run = await _run_stock(_stock_body(stock_states))
+
+    _assert_stock_bad_payload(run.result)
+
+
+@pytest.mark.asyncio
+async def test_action_markers_cannot_be_assembled_from_two_carts(
+    stock_states: dict[str, str],
+) -> None:
+    raw = stock_states[_STOCK_CART]
+    stock_states[_STOCK_CART] = _edit_subscription(raw, (*_ACTION, "id"))
+    stock_states["webAddToCart-extra"] = _edit_subscription(raw, (*_ACTION, "behavior"))
+
+    run = await _run_stock(_stock_body(stock_states))
+
+    _assert_stock_bad_payload(run.result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("valid_first", [True, False])
+@pytest.mark.parametrize("conflict", ["broken", "foreign", "no-action"])
+async def test_one_confirmed_cart_cannot_override_a_conflicting_duplicate(
+    stock_states: dict[str, str], valid_first: bool, conflict: str
+) -> None:
+    valid = stock_states.pop(_STOCK_CART)
+    if conflict == "broken":
+        other = "{"
+    elif conflict == "foreign":
+        other = _edit_subscription(valid, (*_ACTION, "params", "sku"), "2")
+    else:
+        other = _edit_subscription(valid, _ACTION)
+    first, second = (valid, other) if valid_first else (other, valid)
+    stock_states.update({_STOCK_CART: first, "webAddToCart-extra": second})
+
+    run = await _run_stock(_stock_body(stock_states))
+
+    _assert_stock_bad_payload(run.result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("defect", ["duplicate-member", "nan"])
+async def test_invalid_inner_json_cannot_confirm_subscription(
+    stock_states: dict[str, str], defect: str
+) -> None:
+    raw = stock_states[_STOCK_CART]
+    if defect == "duplicate-member":
+        # A last-wins decoder would see a valid action.
+        raw = raw.replace(
+            '"id":"subscribeToStock"', '"id":"buy","id":"subscribeToStock"'
+        )
+    else:
+        raw = raw[:-1] + ',"ignored":NaN}'
+    stock_states[_STOCK_CART] = raw
+
+    run = await _run_stock(_stock_body(stock_states))
+
+    _assert_stock_bad_payload(run.result)
+
+
+@pytest.mark.asyncio
+async def test_exhausted_json_decoder_nesting_does_not_confirm_subscription(
+    stock_states: dict[str, str],
+) -> None:
+    # CPython 3.14's C decoder can nest beyond the Python recursion limit.
+    depth = 100_000
+    raw = (
+        stock_states[_STOCK_CART][:-1]
+        + ',"ignored":'
+        + "[" * depth
+        + "0"
+        + "]" * depth
+        + "}"
+    )
+    with pytest.raises(RecursionError):
+        json.loads(raw)
+    stock_states[_STOCK_CART] = raw
+
+    run = await _run_stock(_stock_body(stock_states))
+
+    _assert_stock_bad_payload(run.result)
+
+
+@pytest.mark.asyncio
+async def test_invalid_outer_envelope_cannot_confirm_subscription(
+    stock_states: dict[str, str],
+) -> None:
+    body = json.dumps({"widgetStates": stock_states | {"extra-synthetic": 42}}).encode()
+
+    run = await _run_stock(body)
+
+    assert run.result == _failure(FetchFailureReason.bad_payload, "ValidationError")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("order", "unavailable"),
+    [
+        pytest.param("valid-last", False, id="valid-last-no-price"),
+        pytest.param("valid-first", False, id="valid-first-no-price"),
+        pytest.param("valid-last", True, id="valid-last-availability-false"),
+        pytest.param("identical", False, id="identical-confirmations"),
+    ],
+)
+async def test_repeated_full_cart_key_cannot_confirm_stock_subscription(
+    stock_states: dict[str, str], order: str, unavailable: bool
+) -> None:
+    valid = stock_states.pop(_STOCK_CART)
+    if unavailable:
+        stock_states[_STOCK_PRICE] = json.dumps(
+            {"isAvailable": False, "price": "659\u2009₽"}
+        )
+    first, second = {
+        "valid-last": ("{}", valid),
+        "valid-first": (valid, "{}"),
+        "identical": (valid, valid),
+    }[order]
+    body = _stock_body_with_repeated_cart(stock_states, first, second)
+
+    run = await _run_stock(body)
+
+    detail = "isAvailable is false" if unavailable else "webPrice missing"
+    assert run.result == _failure(FetchFailureReason.bad_payload, detail)
+
+
+@pytest.mark.asyncio
+async def test_repeated_root_widget_states_cannot_confirm_stock_subscription(
+    stock_states: dict[str, str],
+) -> None:
+    body = _raw_json_object(
+        ("widgetStates", b"{}"),
+        ("widgetStates", json.dumps(stock_states).encode()),
+    )
+
+    run = await _run_stock(body)
+
+    assert run.result == _failure(FetchFailureReason.bad_payload, "webPrice missing")
+
+
+@pytest.mark.asyncio
+async def test_repeated_full_cart_key_does_not_discard_available_price(
+    stock_states: dict[str, str],
+) -> None:
+    stock_states[_STOCK_PRICE] = json.dumps(
+        {"isAvailable": True, "price": "659\u2009₽", "cardPrice": "599\u2009₽"}
+    )
+    control = await _run_stock(_stock_body(stock_states))
+    valid = stock_states.pop(_STOCK_CART)
+    repeated = await _run_stock(
+        _stock_body_with_repeated_cart(stock_states, "{}", valid)
+    )
+
+    assert control.result == MarketplaceProductData(name=_STOCK_NAME, price=59_900)
+    assert repeated.result == control.result
+
+
+@pytest.mark.asyncio
+async def test_duplicate_unrelated_names_do_not_discard_stock_subscription(
+    stock_states: dict[str, str],
+) -> None:
+    states = _raw_json_object(
+        *((key, json.dumps(value).encode()) for key, value in stock_states.items()),
+        ("webAddToCartCompact-synthetic", b'"{}"'),
+        ("webAddToCartCompact-synthetic", b'"{}"'),
+    )
+    body = _raw_json_object(
+        ("extra-synthetic", b'{"widgetStates":{},"widgetStates":{}}'),
+        ("widgetStates", states),
+        ("extra-synthetic", b"{}"),
+    )
+
+    run = await _run_stock(body)
+
+    _assert_out_of_stock(run.result, _STOCK_NAME)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "secondary_input",
+    [
+        pytest.param(b"{", id="decoder-error"),
+        pytest.param(b"[]", id="root-is-array"),
+        pytest.param(b"{}", id="no-widget-states"),
+        pytest.param(b'{"widgetStates":[]}', id="widget-states-is-array"),
+    ],
+)
+async def test_unverifiable_secondary_parse_cannot_confirm_stock_subscription(
+    stock_states: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    secondary_input: bytes,
+) -> None:
+    # The current schema would reject these shapes before the secondary parse.
+    # Simulate divergence at that decoder only, leaving schema and cart parsing real.
+    body = _stock_body(stock_states)
+    checked: list[bytes] = []
+
+    def decode(raw: str | bytes, **options: Any) -> object:
+        if isinstance(raw, bytes):
+            checked.append(raw)
+            raw = secondary_input
+        return json.loads(raw, **options)
+
+    monkeypatch.setattr(ozon_module, "json", SimpleNamespace(loads=decode))
+
+    run = await _run_stock(body)
+
+    assert checked == [body]
+    assert run.result == _failure(FetchFailureReason.bad_payload, "webPrice missing")
+
+
+@pytest.mark.asyncio
+async def test_subscription_decode_failure_logs_context_without_body_or_decoder_error(
+    stock_states: dict[str, str],
+) -> None:
+    fake_secret = "SYNTHETIC-SENSITIVE-CART-FIELD"
+    broken = stock_states[_STOCK_CART][:-1] + f',"private":"{fake_secret}",}}'
+    with pytest.raises(json.JSONDecodeError) as decoder:
+        json.loads(broken)
+    stock_states[_STOCK_CART] = broken
+    body = _stock_body(stock_states)
+
+    run = await _run_stock(body)
+
+    assert run.result == _failure(FetchFailureReason.bad_payload, "webPrice missing")
+    assert [(r["level"].name, r["message"]) for r in run.records] == [
+        ("ERROR", "Ozon article 1: webPrice missing")
+    ]
+    channels = (str(run.result.model_dump()), repr(run.records))
+    for sensitive in (fake_secret, broken, body.decode(), str(decoder.value)):
+        assert all(sensitive not in channel for channel in channels)
+    assert run.records[0]["exception"] is None
