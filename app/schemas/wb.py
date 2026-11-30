@@ -45,3 +45,11 @@ class WbDetailResponse(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
     products: list[WbProduct]
+
+
+class WbBatchResponse(BaseModel):
+    """Keep entries raw so the client can isolate malformed cards."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    products: Annotated[list[object], Field(strict=True)]

@@ -13,12 +13,14 @@ from urllib.parse import urlencode
 import httpx
 from loguru import logger
 from pydantic import ValidationError
+from pydantic_core import from_json
 
 from app.schemas.marketplace import FetchFailureReason
 from app.schemas.marketplace import MarketplaceFetchFailure
 from app.schemas.marketplace import MarketplaceFetchResult
 from app.schemas.marketplace import MarketplaceProductData
 from app.schemas.marketplace import WbSizeData
+from app.schemas.wb import WbBatchResponse
 from app.schemas.wb import WbDetailResponse
 from app.schemas.wb import WbProduct
 from app.schemas.wb import WbSize
@@ -270,17 +272,18 @@ class WbClient(BaseMarketplaceClient):
     def _parse_batch(
         self, chunk: Sequence[int], body: bytes
     ) -> dict[int, MarketplaceFetchResult]:
-        """An absent article in a non-empty batch is assumed not found."""
+        """An unmatched article is not found only if every entry has a strict ID."""
         try:
-            parsed = WbDetailResponse.model_validate_json(body)
-        except ValidationError as e:
-            # `str(e)` is never used - it echoes the offending input value.
-            logger.error(
-                f"Bad payload for batch of {len(chunk)} articles: {type(e).__name__}"
-            )
+            # Reject non-JSON numeric tokens before isolating individual cards.
+            decoded = from_json(body, allow_inf_nan=False)
+            parsed = WbBatchResponse.model_validate(decoded)
+        except ValueError:
+            # Keep one sanitized diagnostic for decoding and envelope errors.
+            detail = "ValidationError"
+            logger.error(f"Bad payload for batch of {len(chunk)} articles: {detail}")
             failure = MarketplaceFetchFailure(
                 reason=FetchFailureReason.bad_payload,
-                detail=type(e).__name__,
+                detail=detail,
             )
             return dict.fromkeys(chunk, failure)
 
@@ -292,23 +295,39 @@ class WbClient(BaseMarketplaceClient):
             )
             return dict.fromkeys(chunk, empty)
 
-        by_id: dict[int, WbProduct] = {}
+        by_id: dict[int, object] = {}
+        has_unidentified = False
         for item in parsed.products:
-            by_id.setdefault(item.id, item)
+            item_id = item.get("id") if isinstance(item, dict) else None
+            if type(item_id) is int:
+                # The first occurrence wins even if its other fields are invalid.
+                by_id.setdefault(item_id, item)
+            else:
+                has_unidentified = True
+
+        if has_unidentified:
+            logger.error(f"Unidentifiable products for batch of {len(chunk)} articles")
 
         results: dict[int, MarketplaceFetchResult] = {}
         absent = 0
         no_price = 0
         for article in chunk:
-            product = by_id.get(article)
-            if product is None:
-                absent += 1
-                results[article] = MarketplaceFetchFailure(
-                    reason=FetchFailureReason.not_found,
-                    detail="absent from batch response",
-                )
+            item = by_id.get(article)
+            if item is None:
+                if has_unidentified:
+                    results[article] = MarketplaceFetchFailure(
+                        reason=FetchFailureReason.bad_payload,
+                        detail="unidentifiable products in batch response",
+                    )
+                else:
+                    absent += 1
+                    results[article] = MarketplaceFetchFailure(
+                        reason=FetchFailureReason.not_found,
+                        detail="absent from batch response",
+                    )
                 continue
             try:
+                product = WbProduct.model_validate(item)
                 wb_sizes = _collect_wb_sizes(product.sizes)
                 price = _select_wb_price(product.sizes)
                 if price is None:

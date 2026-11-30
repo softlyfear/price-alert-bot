@@ -309,12 +309,93 @@ async def test_unrequested_products_in_the_response_are_ignored() -> None:
 
 
 @pytest.mark.asyncio
+async def test_unrequested_malformed_card_does_not_change_an_absent_article(
+    log_records: list[Record],
+) -> None:
+    malformed = _product(99, price=200)
+    malformed["name"] = 424242
+    body = _payload(malformed, _product(1, price=100))
+    results = await _fetch(_recording(httpx.Response(200, content=body), []), [1, 2])
+
+    assert results == {
+        1: MarketplaceProductData(name="Товар", price=100, wb_sizes={}),
+        2: _failure(FetchFailureReason.not_found, "absent from batch response"),
+    }
+    assert [r["level"].name for r in log_records] == ["INFO"]
+
+
+@pytest.mark.asyncio
 async def test_first_product_wins_when_the_response_repeats_an_id() -> None:
     """Same rule as the single path (first match by ``id``)."""
     body = _payload(_product(1, price=100), _product(1, price=999))
     results = await _fetch(_recording(httpx.Response(200, content=body), []), [1])
 
     assert results == {1: MarketplaceProductData(name="Товар", price=100, wb_sizes={})}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "malformed_first", [False, True], ids=["valid_first", "bad_first"]
+)
+async def test_first_duplicate_is_selected_before_card_validation(
+    malformed_first: bool,
+) -> None:
+    valid = _product(1, price=100)
+    malformed = _product(1, price=999)
+    malformed["sizes"][0]["optionId"] = "1234"
+    cards = (malformed, valid) if malformed_first else (valid, malformed)
+    results = await _fetch(
+        _recording(httpx.Response(200, content=_payload(*cards)), []), [1]
+    )
+
+    expected = (
+        _failure(FetchFailureReason.bad_payload, "ValidationError")
+        if malformed_first
+        else MarketplaceProductData(name="Товар", price=100, wb_sizes={})
+    )
+    assert results == {1: expected}
+
+
+@pytest.fixture
+def mixed_option_id_body() -> bytes:
+    good = _template()
+    malformed = copy.deepcopy(good)
+    malformed["id"] = 7
+    malformed["sizes"][1]["optionId"] = "1294600122"
+    return _payload(malformed, good)
+
+
+@pytest.mark.asyncio
+async def test_string_option_id_does_not_discard_healthy_batch_neighbor(
+    mixed_option_id_body: bytes,
+) -> None:
+    seen: list[httpx.Request] = []
+    response = httpx.Response(200, content=mixed_option_id_body)
+    results = await _fetch(_recording(response, seen), [860043555, 7])
+
+    assert len(seen) == 1
+    assert _raw_nm(seen[0]) == "860043555;7"
+    assert set(results) == {860043555, 7}
+    assert results[860043555] == MarketplaceProductData(
+        name="Кроссовки женские на высокой подошве",
+        price=142900,
+        wb_sizes=_FIXTURE_SIZES,
+    )
+    assert results[7] == _failure(FetchFailureReason.bad_payload, "ValidationError")
+
+
+@pytest.mark.asyncio
+async def test_single_lookup_still_rejects_neighbor_with_string_option_id(
+    mixed_option_id_body: bytes,
+) -> None:
+    seen: list[httpx.Request] = []
+    response = httpx.Response(200, content=mixed_option_id_body)
+    async with _client_with(_recording(response, seen)) as client:
+        result = await WbClient(client, StubWbAccess()).get_product_data(860043555)
+
+    assert len(seen) == 1
+    assert _raw_nm(seen[0]) == "860043555"
+    assert result == _failure(FetchFailureReason.bad_payload, "ValidationError")
 
 
 @pytest.mark.asyncio
@@ -338,34 +419,144 @@ async def test_one_malformed_product_is_bad_payload_for_that_article_only() -> N
     assert "xxxx" not in records[0]["message"]
 
 
+def _diagnostic_text(records: list[Record]) -> str:
+    return "\n".join(f"{r['message']}{r['extra']}{r['exception']}" for r in records)
+
+
+def _payload_with_raw_neighbor(neighbor: bytes) -> bytes:
+    healthy = json.dumps(_product(3, price=9900, name="RAW-HEALTHY-CARD")).encode()
+    return b'{"products": [' + neighbor + b", " + healthy + b"]}"
+
+
+@pytest.mark.asyncio
+async def test_known_malformed_card_is_bad_payload_but_absent_article_is_not_found(
+    log_records: list[Record],
+) -> None:
+    malformed = _product(1)
+    malformed["name"] = 424242
+    body = _payload(malformed, _product(3, price=9900))
+    results = await _fetch(_recording(httpx.Response(200, content=body), []), [1, 2, 3])
+
+    assert results == {
+        1: _failure(FetchFailureReason.bad_payload, "ValidationError"),
+        2: _failure(FetchFailureReason.not_found, "absent from batch response"),
+        3: MarketplaceProductData(name="Товар", price=9900, wb_sizes={}),
+    }
+    errors = [r for r in log_records if r["level"].name == "ERROR"]
+    assert len(errors) == 1
+    assert "Bad product data" in errors[0]["message"]
+    assert "424242" not in _diagnostic_text(log_records)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "body",
+    "id_field",
     [
-        b"<html>not json</html>",
-        b'{"products": "nope"}',
-        json.dumps({"products": [{"id": 1, "name": 424242, "sizes": []}]}).encode(),
-        json.dumps({"products": [{"name": "no id", "sizes": []}]}).encode(),
+        pytest.param(None, id="non_object"),
+        pytest.param({}, id="missing_id"),
+        pytest.param({"id": None}, id="null_id"),
+        pytest.param({"id": True}, id="true_is_not_article_1"),
+        pytest.param({"id": "1"}, id="string_is_not_article_1"),
+        pytest.param({"id": 1.25}, id="fraction_is_not_article_1"),
+        pytest.param({"id": 1.0}, id="integral_float_is_not_article_1"),
     ],
-    ids=["not_json", "products_not_a_list", "name_not_a_string", "product_without_id"],
 )
-async def test_changed_response_format_is_bad_payload_for_every_article_with_one_log(
-    body: bytes,
+async def test_unidentifiable_card_makes_only_unmatched_articles_bad_payload(
+    id_field: dict[str, object] | None,
+    log_records: list[Record],
 ) -> None:
-    """AC2(д). Mutations: failure only for the first article; one record per
-    article; ``str(e)`` in ``detail`` (it echoes ``424242``)."""
-    records, sink_id = _capture()
-    try:
-        results = await _fetch(
-            _recording(httpx.Response(200, content=body), []), [1, 2, 3]
-        )
-    finally:
-        logger.remove(sink_id)
+    marker = "RAW-UNIDENTIFIABLE-CARD"
+    card: object = marker
+    if id_field is not None:
+        malformed = _product(99, price=900, name=marker)
+        del malformed["id"]
+        malformed.update(id_field)
+        card = malformed
+    body = _payload(card, _product(3, price=9900))
+    results = await _fetch(_recording(httpx.Response(200, content=body), []), [1, 3])
+
+    assert set(results) == {1, 3}
+    assert results[3] == MarketplaceProductData(name="Товар", price=9900, wb_sizes={})
+    unmatched = results[1]
+    assert isinstance(unmatched, MarketplaceFetchFailure)
+    assert unmatched.reason == FetchFailureReason.bad_payload
+    assert marker not in repr(unmatched)
+    assert [r["level"].name for r in log_records] == ["ERROR"]
+    assert "Unidentifiable products" in log_records[0]["message"]
+    assert marker not in _diagnostic_text(log_records)
+
+
+@pytest.mark.asyncio
+async def test_multiple_unidentifiable_cards_log_once_even_if_all_articles_match(
+    log_records: list[Record],
+) -> None:
+    marker = "RAW-UNIDENTIFIABLE-CARD"
+    malformed = _product(1, price=900, name=marker)
+    malformed["id"] = True
+    body = _payload(malformed, marker, _product(1, price=100))
+    results = await _fetch(_recording(httpx.Response(200, content=body), []), [1])
+
+    assert results == {1: MarketplaceProductData(name="Товар", price=100, wb_sizes={})}
+    assert [r["level"].name for r in log_records] == ["ERROR"]
+    assert "Unidentifiable products" in log_records[0]["message"]
+    assert marker not in _diagnostic_text(log_records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "articles"),
+    [
+        pytest.param(b"<html>RAW-ENVELOPE</html>", [1, 2, 3], id="not_json"),
+        pytest.param(b'["RAW-ENVELOPE"]', [1, 2, 3], id="root_not_an_object"),
+        pytest.param(b'{"other": "RAW-ENVELOPE"}', [1, 2, 3], id="products_missing"),
+        pytest.param(
+            b'{"products": "RAW-ENVELOPE"}', [1, 2, 3], id="products_not_a_list"
+        ),
+        pytest.param(_payload_with_raw_neighbor(b"NaN"), [1, 3], id="bare_nan"),
+        pytest.param(
+            _payload_with_raw_neighbor(b"Infinity"), [1, 3], id="bare_infinity"
+        ),
+        pytest.param(
+            _payload_with_raw_neighbor(b"-Infinity"), [1, 3], id="bare_minus_infinity"
+        ),
+    ],
+)
+async def test_invalid_envelope_is_bad_payload_for_every_article_with_one_log(
+    body: bytes,
+    articles: list[int],
+    log_records: list[Record],
+) -> None:
+    results = await _fetch(_recording(httpx.Response(200, content=body), []), articles)
 
     expected = _failure(FetchFailureReason.bad_payload, "ValidationError")
-    assert results == {1: expected, 2: expected, 3: expected}
-    assert [r["level"].name for r in records] == ["ERROR"]
-    assert "424242" not in records[0]["message"]
+    assert results == dict.fromkeys(articles, expected)
+    assert [r["level"].name for r in log_records] == ["ERROR"]
+    assert "Bad payload for batch" in log_records[0]["message"]
+    diagnostics = _diagnostic_text(log_records)
+    for marker in ("RAW-ENVELOPE", "RAW-HEALTHY-CARD", "NaN", "Infinity"):
+        assert marker not in diagnostics
+
+
+@pytest.mark.asyncio
+async def test_quoted_nan_is_unidentifiable_but_keeps_the_healthy_card_price(
+    log_records: list[Record],
+) -> None:
+    body = _payload_with_raw_neighbor(b'"NaN"')
+    results = await _fetch(_recording(httpx.Response(200, content=body), []), [1, 3])
+
+    assert set(results) == {1, 3}
+    assert results[3] == MarketplaceProductData(
+        name="RAW-HEALTHY-CARD", price=9900, wb_sizes={}
+    )
+    unmatched = results[1]
+    assert isinstance(unmatched, MarketplaceFetchFailure)
+    assert unmatched.reason == FetchFailureReason.bad_payload
+    assert "NaN" not in repr(unmatched)
+    assert [r["level"].name for r in log_records] == ["ERROR"]
+    assert "Unidentifiable products" in log_records[0]["message"]
+    diagnostics = _diagnostic_text(log_records)
+    assert "NaN" not in diagnostics
+    assert "RAW-HEALTHY-CARD" not in diagnostics
 
 
 # --- request-level failures: same category and detail as the single path ----
