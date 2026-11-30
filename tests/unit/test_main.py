@@ -11,6 +11,9 @@ import traceback
 from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
+from collections.abc import Coroutine
+from inspect import CORO_CLOSED
+from inspect import getcoroutinestate
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -27,6 +30,8 @@ from aiogram import Dispatcher
 from aiogram import Router
 from aiogram.exceptions import TelegramNetworkError
 from aiogram.exceptions import TelegramUnauthorizedError
+from aiogram.fsm.storage.base import BaseEventIsolation
+from aiogram.fsm.storage.base import StorageKey
 from aiogram.fsm.storage.redis import RedisStorage
 from aiogram.methods import GetMe
 from aiogram.methods import GetUpdates
@@ -170,9 +175,7 @@ async def test_lifespan_fails_honestly_when_redis_is_unreachable(
     """Real ``create_storage()`` runs (so the real password-extraction code
     path is exercised); only the network call inside it is intercepted, by
     monkeypatching ``redis.asyncio.Redis.ping`` to fail without opening a
-    socket. Also asserts the ping-failure branch closes the storage's
-    client exactly once (mutation target: deleting ``await storage.close()``
-    inside ``_ensure_redis_available``).
+    socket. Also asserts the failed startup closes the storage once.
     """
     from redis.asyncio import Redis
 
@@ -810,6 +813,17 @@ class _FakeShutdownStorage:
             raise self._raises
 
 
+class _FakeShutdownEventIsolation:
+    def __init__(self, recorder: _Recorder, raises: Exception | None) -> None:
+        self._recorder = recorder
+        self._raises = raises
+
+    async def close(self) -> None:
+        self._recorder.events.append("close_event_isolation")
+        if self._raises is not None:
+            raise self._raises
+
+
 class _FakeShutdownDispatcher:
     def __init__(
         self,
@@ -817,10 +831,14 @@ class _FakeShutdownDispatcher:
         *,
         stop_event: asyncio.Event,
         raises: Exception | None = None,
+        isolation_raises: Exception | None = None,
     ) -> None:
         self._recorder = recorder
         self._stop_event = stop_event
         self._raises = raises
+        self.fsm = SimpleNamespace(
+            events_isolation=_FakeShutdownEventIsolation(recorder, isolation_raises)
+        )
 
     async def stop_polling(self) -> None:
         self._recorder.events.append("stop_polling")
@@ -925,6 +943,7 @@ def _build_shutdown_doubles(
     close_bot_session_raises: Exception | None = None,
     close_http_client_raises: Exception | None = None,
     close_storage_raises: Exception | None = None,
+    close_event_isolation_raises: Exception | None = None,
     close_wb_access_raises: Exception | None = None,
     close_wb_access_hangs: bool = False,
     close_ozon_access_raises: Exception | None = None,
@@ -955,7 +974,10 @@ def _build_shutdown_doubles(
     scheduler_task = asyncio.create_task(scheduler_stub())
 
     dispatcher = _FakeShutdownDispatcher(
-        recorder, stop_event=polling_event, raises=stop_polling_raises
+        recorder,
+        stop_event=polling_event,
+        raises=stop_polling_raises,
+        isolation_raises=close_event_isolation_raises,
     )
     bot = _FakeShutdownBot(recorder, raises=close_bot_session_raises)
     http_client = _FakeShutdownHttpClient(recorder, raises=close_http_client_raises)
@@ -1043,12 +1065,13 @@ _EXPECTED_ORDER = [
     "close_http_client",
     "close_ozon_session",
     "close_storage",
+    "close_event_isolation",
     "dispose_engine",
 ]
 
 
 @pytest.mark.asyncio
-async def test_shutdown_runs_all_twelve_steps_in_the_exact_documented_order(
+async def test_shutdown_runs_all_steps_in_the_exact_documented_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     recorder = _Recorder()
@@ -1217,6 +1240,8 @@ async def test_shutdown_continues_after_one_step_fails_and_logs_exactly_that_ste
         doubles_kwargs["close_http_client_raises"] = boom
     elif failing_step == "close_storage":
         doubles_kwargs["close_storage_raises"] = boom
+    elif failing_step == "close_event_isolation":
+        doubles_kwargs["close_event_isolation_raises"] = boom
     elif failing_step == "wait_polling_task":
         generic_kwargs["wait_polling_task_raises"] = boom
     elif failing_step == "wait_scheduler_task":
@@ -1310,11 +1335,12 @@ async def test_shutdown_cancels_a_scheduler_that_ignores_stop_after_a_warning(
     assert "scheduler" in warnings[0]
     assert "Timed out" in warnings[0]
     # The steps after the scheduler wait still ran.
-    assert recorder.events[-5:] == [
+    assert recorder.events[-6:] == [
         "close_bot_session",
         "close_http_client",
         "close_ozon_session",
         "close_storage",
+        "close_event_isolation",
         "dispose_engine",
     ]
 
@@ -1545,6 +1571,133 @@ async def test_in_flight_handler_through_the_real_create_dispatcher_is_tracked()
 
     assert await wait_for_inflight_updates(dispatcher, 1) is True
     assert events == ["handler_finished"]
+
+
+@pytest.mark.asyncio
+async def test_real_polling_drains_an_update_blocked_in_fsm_before_closing_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    reading_state = asyncio.Event()
+    release_state = asyncio.Event()
+    next_poll = asyncio.Event()
+    requesting_shutdown = asyncio.Event()
+    draining_updates = asyncio.Event()
+    update = make_command_update("offline-update", chat_id=41, user_id=42)
+    received_offsets: list[int | None] = []
+    update_tasks: list[asyncio.Task[Any]] = []
+
+    class RedisClient(_FakeRedisClient):
+        async def get(self, key: str) -> None:
+            task = asyncio.current_task()
+            assert task is not None
+            update_tasks.append(task)
+            events.append("fsm_read_started")
+            reading_state.set()
+            await release_state.wait()
+            events.append("fsm_read_finished")
+
+        async def aclose(self, close_connection_pool: bool = True) -> None:
+            events.append("close_storage")
+            await super().aclose(close_connection_pool)
+
+    class Isolation(BaseEventIsolation):
+        @contextlib.asynccontextmanager
+        async def lock(self, key: StorageKey) -> AsyncIterator[None]:
+            events.append("isolation_entered")
+            try:
+                yield
+            finally:
+                events.append("isolation_exited")
+
+        async def close(self) -> None:
+            events.append("close_event_isolation")
+
+    async def respond(method: TelegramMethod[Any]) -> object:
+        if isinstance(method, GetUpdates):
+            received_offsets.append(method.offset)
+            if len(received_offsets) == 1:
+                return [update]
+            next_poll.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                events.append("long_poll_ended")
+        return True
+
+    async def custom_shutdown_hook() -> None:
+        events.append("shutdown_hook")
+
+    async def handle(message: TgMessage) -> None:
+        assert message.text == "/offline-update"
+        events.append("handler_finished")
+
+    async def dispose_engine() -> None:
+        events.append("dispose_engine")
+
+    def dispatcher_factory(*args: Any) -> Dispatcher:
+        dispatcher = create_dispatcher(*args)
+        dispatcher.fsm.events_isolation = Isolation()
+        dispatcher.shutdown.register(custom_shutdown_hook)
+        dispatcher.message.register(handle)
+        return dispatcher
+
+    async def observe_drain(
+        dispatcher: Dispatcher,
+        timeout: float,  # noqa: ASYNC109 -- mirrors app.bot.setup.wait_for_inflight_updates
+    ) -> bool:
+        draining_updates.set()
+        return await wait_for_inflight_updates(dispatcher, timeout)
+
+    bot = build_fake_bot(responder=respond)
+    redis = RedisClient()
+    _patch_orchestration_factories(monkeypatch, bot=bot, redis_client=redis)
+    monkeypatch.setattr(main, "create_dispatcher", dispatcher_factory)
+    monkeypatch.setattr(main, "dispose_engine", dispose_engine)
+    monkeypatch.setattr(main, "wait_for_inflight_updates", observe_drain)
+
+    async def run_lifespan() -> None:
+        async with main.lifespan(main.app):
+            await requesting_shutdown.wait()
+
+    task = asyncio.create_task(run_lifespan())
+    before_release = [
+        "isolation_entered",
+        "fsm_read_started",
+        "long_poll_ended",
+        "shutdown_hook",
+    ]
+    try:
+        async with asyncio.timeout(2):
+            await reading_state.wait()
+            await next_poll.wait()
+            requesting_shutdown.set()
+            await draining_updates.wait()
+        assert received_offsets == [None, update.update_id + 1]
+        assert main.app.state.polling_task.done()
+        assert not task.done()
+        assert len(update_tasks) == 1 and not update_tasks[0].done()
+        assert bot.session.closed is False  # type: ignore[attr-defined]
+        assert events == before_release
+    finally:
+        requesting_shutdown.set()
+        release_state.set()
+        async with asyncio.timeout(2):
+            await task
+            for update_task in update_tasks:
+                await update_task
+
+    assert bot.session.closed is True  # type: ignore[attr-defined]
+    assert redis.aclose_calls == 1
+    assert events == [
+        *before_release,
+        "fsm_read_finished",
+        "handler_finished",
+        "isolation_exited",
+        "close_storage",
+        "close_event_isolation",
+        "dispose_engine",
+    ]
 
 
 @pytest.mark.asyncio
@@ -1928,7 +2081,13 @@ class _CleanupProbe:
     """Records which cleanup steps ran, optionally failing one of them."""
 
     def __init__(
-        self, monkeypatch: pytest.MonkeyPatch, bot: Bot, failing: str | None = None
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        bot: Bot,
+        failing: str | None = None,
+        *,
+        start_polling: StartPolling | None = None,
+        stop_polling: StartPolling | None = None,
     ) -> None:
         self.events: list[str] = []
         self.storage = _patch_orchestration_factories(monkeypatch, bot=bot)
@@ -1941,6 +2100,21 @@ class _CleanupProbe:
         self._wrap(bot.session, "close", "close_bot_session")
         self._wrap(httpx.AsyncClient, "aclose", "close_http_client", monkeypatch)
         self._wrap(self.storage, "close", "close_storage", monkeypatch)
+
+        def create_dispatcher_with_close_probe(
+            storage: RedisStorage, *args: Any
+        ) -> Dispatcher:
+            dispatcher = _build_bare_dispatcher(
+                storage, start_polling=start_polling, stop_polling=stop_polling
+            )
+            self._wrap(
+                dispatcher.fsm.events_isolation, "close", "close_event_isolation"
+            )
+            return dispatcher
+
+        monkeypatch.setattr(
+            main, "create_dispatcher", create_dispatcher_with_close_probe
+        )
 
         async def fake_dispose_engine() -> None:
             self._record("dispose_engine")
@@ -1977,8 +2151,100 @@ _ALL_CLEANUP_STEPS = [
     "close_http_client",
     "close_ozon_session",
     "close_storage",
+    "close_event_isolation",
     "dispose_engine",
 ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["get_engine", "create_storage"])
+async def test_early_startup_disposes_only_an_acquired_engine(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure: str,
+) -> None:
+    probe = _CleanupProbe(monkeypatch, build_fake_bot())
+    boom = OSError(failure)
+
+    def get_engine() -> object:
+        probe.events.append("get_engine")
+        if failure == "get_engine":
+            raise boom
+        return object()
+
+    def create_storage(settings: Settings) -> RedisStorage:
+        probe.events.append("create_storage")
+        raise boom
+
+    monkeypatch.setattr(main, "get_engine", get_engine)
+    monkeypatch.setattr(main, "create_storage", create_storage)
+
+    with pytest.raises(OSError) as exc_info:
+        async with main.lifespan(main.app):
+            pytest.fail("lifespan must not yield when startup fails")
+
+    assert exc_info.value is boom
+    expected = ["get_engine"]
+    if failure == "create_storage":
+        expected += ["create_storage", "dispose_engine"]
+    assert probe.events == expected
+    assert "Shutdown step failed" not in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_ping", [False, True], ids=["offline", "cancelled"])
+async def test_redis_ping_abort_preserves_its_outcome_even_if_storage_close_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    cancel_ping: bool,
+) -> None:
+    probe = _CleanupProbe(monkeypatch, build_fake_bot())
+    ping_entered = asyncio.Event()
+    ping_failure = ConnectionError("simulated Redis ping failure")
+    close_marker = "synthetic-redis-secret-in-close-error"
+
+    async def ping() -> bool:
+        probe.events.append("ping")
+        ping_entered.set()
+        if cancel_ping:
+            await asyncio.Event().wait()
+        raise ping_failure
+
+    async def failing_close() -> None:
+        probe.events.append("close_storage")
+        raise OSError(close_marker)
+
+    def unexpected_http(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        pytest.fail("HTTP client must not be created after Redis ping aborts")
+
+    async def enter_lifespan() -> None:
+        async with main.lifespan(main.app):
+            pytest.fail("lifespan must not yield after Redis ping aborts")
+
+    monkeypatch.setattr(probe.storage.redis, "ping", ping)
+    monkeypatch.setattr(probe.storage, "close", failing_close)
+    monkeypatch.setattr(httpx, "AsyncClient", unexpected_http)
+
+    if cancel_ping:
+        task = asyncio.create_task(enter_lifespan())
+        try:
+            async with asyncio.timeout(2):
+                await ping_entered.wait()
+        finally:
+            task.cancel("startup interrupted")
+            with pytest.raises(asyncio.CancelledError, match="startup interrupted"):
+                await task
+        assert task.cancelled()
+    else:
+        with pytest.raises(RuntimeError, match=r"^Redis is not reachable$") as err:
+            await enter_lifespan()
+        assert err.value.__cause__ is ping_failure
+
+    assert probe.events == ["ping", "close_storage", "dispose_engine"]
+    stderr = capsys.readouterr().err
+    assert stderr.count("Shutdown step failed: close_storage") == 1
+    assert "OSError" in stderr
+    assert close_marker not in stderr
 
 
 @pytest.mark.asyncio
@@ -2422,28 +2688,101 @@ async def test_exit_after_a_termination_request_runs_the_ordinary_shutdown(
 
 
 @pytest.mark.asyncio
-async def test_failed_startup_after_polling_began_does_not_request_termination(
-    monkeypatch: pytest.MonkeyPatch, termination_spy: _TerminationSpy
+async def test_rejected_scheduler_task_leaves_polling_finished_before_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+    termination_spy: _TerminationSpy,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Mutation: drop ``watch.stopping = True`` in the ``except BaseException``
-    branch -- the already created polling task finishes during/after cleanup
-    and would be taken for a death."""
-    _patch_orchestration_factories(
-        monkeypatch, bot=build_fake_bot(), start_polling=_finish_immediately
+    stop_requested = asyncio.Event()
+    polling_may_finish = asyncio.Event()
+    polling_tasks: list[asyncio.Task[None]] = []
+    boom = RuntimeError("scheduler task rejected")
+
+    async def poll() -> None:
+        probe.events.append("polling_started")
+        await stop_requested.wait()
+        await polling_may_finish.wait()
+        probe.events.append("polling_finished")
+
+    async def stop_polling() -> None:
+        probe.events.append("stop_polling")
+        stop_requested.set()
+
+    async def scheduler() -> None:
+        pytest.fail("rejected scheduler must not run")
+
+    rejected: list[Coroutine[object, object, None]] = []
+    polling_coro: Coroutine[object, object, None] | None = None
+
+    def start_polling(*args: Any, **kwargs: Any) -> Coroutine[object, object, None]:
+        nonlocal polling_coro
+        polling_coro = poll()
+        return polling_coro
+
+    def price_check_loop(*args: Any, **kwargs: Any) -> Coroutine[object, object, None]:
+        coro = scheduler()
+        rejected.append(coro)
+        return coro
+
+    probe = _CleanupProbe(
+        monkeypatch,
+        build_fake_bot(),
+        start_polling=start_polling,
+        stop_polling=stop_polling,
     )
+    create_task = asyncio.create_task
 
-    def raising_loop(*args: Any, **kwargs: Any) -> Any:
-        raise RuntimeError("scheduler could not be created")
+    def create_or_reject_task(
+        coro: Coroutine[object, object, None], **kwargs: Any
+    ) -> asyncio.Task[None]:
+        if rejected and coro is rejected[0]:
+            raise boom
+        if coro is polling_coro:
+            task = asyncio.eager_task_factory(asyncio.get_running_loop(), coro)
+            polling_tasks.append(task)
+            return task
+        return create_task(coro, **kwargs)
 
-    monkeypatch.setattr(main, "price_check_loop", raising_loop)
+    monkeypatch.setattr(asyncio, "create_task", create_or_reject_task)
+    monkeypatch.setattr(main, "price_check_loop", price_check_loop)
 
-    with pytest.raises(RuntimeError, match="scheduler could not be created"):
-        async with main.lifespan(main.app):
-            pytest.fail("lifespan must not yield when startup fails")
-    await asyncio.wait({main.app.state.polling_task})
+    async def enter_lifespan() -> None:
+        with pytest.raises(RuntimeError) as exc_info:
+            async with main.lifespan(main.app):
+                pytest.fail("lifespan must not yield when startup fails")
+        assert exc_info.value is boom
 
-    assert main.app.state.polling_task.done()
+    startup_task = create_task(enter_lifespan())
+    try:
+        try:
+            async with asyncio.timeout(2):
+                await stop_requested.wait()
+            assert probe.events == ["polling_started", "stop_polling"]
+            assert not startup_task.done()
+        finally:
+            stop_requested.set()
+            polling_may_finish.set()
+            await startup_task
+
+        assert len(polling_tasks) == 1
+        assert polling_tasks[0].done()
+        assert not polling_tasks[0].cancelled()
+        assert probe.events == [
+            "polling_started",
+            "stop_polling",
+            "polling_finished",
+            *_ALL_CLEANUP_STEPS,
+        ]
+        assert len(rejected) == 1
+        assert getcoroutinestate(rejected[0]) == CORO_CLOSED
+    finally:
+        for coro in rejected:
+            coro.close()
+        for task in polling_tasks:
+            await task
+
     assert termination_spy.calls == 0
+    assert "Shutdown step failed" not in capsys.readouterr().err
 
 
 @pytest.mark.asyncio

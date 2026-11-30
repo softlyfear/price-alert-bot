@@ -137,10 +137,22 @@ def create_dispatcher(
         max_products_per_user=max_products_per_user,
         client_factory=client_factory,
     )
+    # aiogram 3.29.1 registers this hook even with close_bot_session=False.
+    # Lifespan owns FSM cleanup after draining updates.
+    dispatcher.shutdown.handlers[:] = [
+        handler
+        for handler in dispatcher.shutdown.handlers
+        if handler.callback != dispatcher.fsm.close
+    ]
+
     dispatcher.update.middleware(DbSessionMiddleware(session_factory))
     dispatcher.include_router(create_root_router())
     tracker = InFlightUpdatesTracker()
-    dispatcher.update.outer_middleware(tracker)
+    # Count updates even while FSM is acquiring isolation or loading state.
+    outer_middleware = dispatcher.update.outer_middleware
+    outer_middleware.unregister(dispatcher.fsm)
+    outer_middleware.register(tracker)
+    outer_middleware.register(dispatcher.fsm)
     dispatcher[_INFLIGHT_KEY] = tracker
     return dispatcher
 

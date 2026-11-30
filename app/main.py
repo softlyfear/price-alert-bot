@@ -8,6 +8,7 @@ import time
 from collections.abc import AsyncGenerator
 from collections.abc import Awaitable
 from collections.abc import Callable
+from collections.abc import Coroutine
 from contextlib import asynccontextmanager
 from typing import Final
 from typing import cast
@@ -115,7 +116,6 @@ async def _ensure_redis_available(storage: RedisStorage) -> None:
         # The shared sync/async stub permits bool; the async client returns a coroutine.
         await cast("Awaitable[bool]", storage.redis.ping())
     except Exception as exc:
-        await storage.close()
         raise RuntimeError("Redis is not reachable") from exc
 
 
@@ -249,6 +249,19 @@ async def _close_storage(storage: RedisStorage) -> None:
     await storage.close()
 
 
+async def _close_event_isolation(dispatcher: Dispatcher) -> None:
+    await dispatcher.fsm.events_isolation.close()
+
+
+def _start_task(coro: Coroutine[object, object, None]) -> "asyncio.Task[None]":
+    try:
+        return asyncio.create_task(coro)
+    except BaseException:
+        # A failed task factory does not take ownership of the coroutine.
+        coro.close()
+        raise
+
+
 async def _run_steps(steps: list[tuple[str, Callable[[], Awaitable[None]]]]) -> None:
     """Continue after failed teardown steps, while propagating cancellation."""
     for name, action in steps:
@@ -261,61 +274,64 @@ async def _run_steps(steps: list[tuple[str, Callable[[], Awaitable[None]]]]) -> 
 
 
 async def _shutdown(
-    dispatcher: Dispatcher,
-    polling_task: "asyncio.Task[None]",
-    scheduler_task: "asyncio.Task[None]",
-    stop_event: asyncio.Event,
-    bot: Bot,
-    http_client: httpx.AsyncClient,
-    storage: RedisStorage,
-    wb_access: BrowserWbAccessProvider,
-    ozon_access: BrowserOzonAccessProvider,
-    ozon_session: OzonSession,
-) -> None:
-    """Stop workers before closing their resources; dispose the engine last."""
-    await _run_steps(
-        [
-            ("signal_scheduler_stop", lambda: _signal_scheduler_stop(stop_event)),
-            ("close_wb_access", lambda: _close_wb_access(wb_access)),
-            ("close_ozon_access", lambda: _close_ozon_access(ozon_access)),
-            (
-                "stop_polling",
-                lambda: _stop_polling_if_running(dispatcher, polling_task),
-            ),
-            ("wait_polling_task", lambda: _await_polling_task(polling_task)),
-            ("wait_inflight_updates", lambda: _await_inflight_updates(dispatcher)),
-            ("wait_scheduler_task", lambda: _await_scheduler_task(scheduler_task)),
-            ("close_bot_session", lambda: _close_bot_session(bot)),
-            ("close_http_client", lambda: _close_http_client(http_client)),
-            ("close_ozon_session", lambda: _close_ozon_session(ozon_session)),
-            ("close_storage", lambda: _close_storage(storage)),
-            ("dispose_engine", dispose_engine),
-        ]
-    )
-
-
-async def _cleanup_failed_startup(
+    dispatcher: Dispatcher | None,
+    polling_task: "asyncio.Task[None] | None",
+    scheduler_task: "asyncio.Task[None] | None",
+    stop_event: asyncio.Event | None,
     bot: Bot | None,
     http_client: httpx.AsyncClient | None,
-    storage: RedisStorage,
-    wb_access: BrowserWbAccessProvider | None = None,
-    ozon_access: BrowserOzonAccessProvider | None = None,
-    ozon_session: OzonSession | None = None,
+    storage: RedisStorage | None,
+    wb_access: BrowserWbAccessProvider | None,
+    ozon_access: BrowserOzonAccessProvider | None,
+    ozon_session: OzonSession | None,
+    *,
+    engine_acquired: bool = True,
+    startup_complete: bool = True,
 ) -> None:
-    """Release successfully created resources, isolating each cleanup step."""
+    """Release only acquired resources and dispose the engine last."""
     steps: list[tuple[str, Callable[[], Awaitable[None]]]] = []
+    providers: list[tuple[str, Callable[[], Awaitable[None]]]] = []
+    workers: list[tuple[str, Callable[[], Awaitable[None]]]] = []
+    if stop_event is not None and scheduler_task is not None:
+        steps.append(
+            ("signal_scheduler_stop", lambda: _signal_scheduler_stop(stop_event))
+        )
     if wb_access is not None:
-        steps.append(("close_wb_access", lambda: _close_wb_access(wb_access)))
+        providers.append(("close_wb_access", lambda: _close_wb_access(wb_access)))
     if ozon_access is not None:
-        steps.append(("close_ozon_access", lambda: _close_ozon_access(ozon_access)))
+        providers.append(("close_ozon_access", lambda: _close_ozon_access(ozon_access)))
+    if dispatcher is not None and polling_task is not None:
+        workers.extend(
+            [
+                (
+                    "stop_polling",
+                    lambda: _stop_polling_if_running(dispatcher, polling_task),
+                ),
+                ("wait_polling_task", lambda: _await_polling_task(polling_task)),
+                ("wait_inflight_updates", lambda: _await_inflight_updates(dispatcher)),
+            ]
+        )
+    if scheduler_task is not None:
+        workers.append(
+            ("wait_scheduler_task", lambda: _await_scheduler_task(scheduler_task))
+        )
+    # Preserve normal provider ordering, but stop partial startup tasks before
+    # releasing any dependency they could have begun using.
+    steps.extend(providers + workers if startup_complete else workers + providers)
     if bot is not None:
         steps.append(("close_bot_session", lambda: _close_bot_session(bot)))
     if http_client is not None:
         steps.append(("close_http_client", lambda: _close_http_client(http_client)))
     if ozon_session is not None:
         steps.append(("close_ozon_session", lambda: _close_ozon_session(ozon_session)))
-    steps.append(("close_storage", lambda: _close_storage(storage)))
-    steps.append(("dispose_engine", dispose_engine))
+    if storage is not None:
+        steps.append(("close_storage", lambda: _close_storage(storage)))
+    if dispatcher is not None:
+        steps.append(
+            ("close_event_isolation", lambda: _close_event_isolation(dispatcher))
+        )
+    if engine_acquired:
+        steps.append(("dispose_engine", dispose_engine))
     await _run_steps(steps)
 
 
@@ -328,17 +344,25 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     """
     setup_logging()
     settings = get_settings()
-    get_engine()
-    storage = create_storage(settings)
-    await _ensure_redis_available(storage)
 
     watch = _BackgroundDeathWatch()
+    engine_acquired = False
+    startup_complete = False
+    storage: RedisStorage | None = None
     bot: Bot | None = None
     http_client: httpx.AsyncClient | None = None
     wb_access: BrowserWbAccessProvider | None = None
     ozon_access: BrowserOzonAccessProvider | None = None
     ozon_session: OzonSession | None = None
+    dispatcher: Dispatcher | None = None
+    polling_task: asyncio.Task[None] | None = None
+    stop_event: asyncio.Event | None = None
+    scheduler_task: asyncio.Task[None] | None = None
     try:
+        get_engine()
+        engine_acquired = True
+        storage = create_storage(settings)
+        await _ensure_redis_available(storage)
         http_client = httpx.AsyncClient(
             timeout=httpx.Timeout(settings.app.HTTP_TIMEOUT_SECONDS)
         )
@@ -421,7 +445,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         )
         await configure_bot_profile(bot)
 
-        polling_task: asyncio.Task[None] = asyncio.create_task(
+        polling_task = _start_task(
             dispatcher.start_polling(bot, handle_signals=False, close_bot_session=False)
         )
         polling_task.add_done_callback(_log_polling_task_failure)
@@ -429,7 +453,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         app.state.polling_task = polling_task
 
         stop_event = asyncio.Event()
-        scheduler_task: asyncio.Task[None] = asyncio.create_task(
+        scheduler_task = _start_task(
             price_check_loop(
                 price_service,
                 sessionmaker,
@@ -441,14 +465,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         scheduler_task.add_done_callback(_log_scheduler_task_failure)
         scheduler_task.add_done_callback(lambda t: watch.task_done(t, "Scheduler"))
         app.state.scheduler_task = scheduler_task
-    except BaseException:
-        watch.stopping = True
-        await _cleanup_failed_startup(
-            bot, http_client, storage, wb_access, ozon_access, ozon_session
-        )
-        raise
 
-    try:
+        startup_complete = True
         yield
     finally:
         watch.stopping = True
@@ -463,6 +481,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             wb_access,
             ozon_access,
             ozon_session,
+            engine_acquired=engine_acquired,
+            startup_complete=startup_complete,
         )
 
 

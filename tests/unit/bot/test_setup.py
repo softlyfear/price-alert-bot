@@ -12,18 +12,24 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
 
+import httpx
 import pytest
+from aiogram import Dispatcher
+from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.methods import SetMyCommands
 from aiogram.methods import SetMyDescription
 from aiogram.methods import SetMyShortDescription
 from aiogram.methods import TelegramMethod
 from aiogram.types import Update
 from pydantic import SecretStr
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.bot import texts
 from app.bot.setup import InFlightUpdatesTracker
 from app.bot.setup import configure_bot_profile
 from app.bot.setup import create_bot
+from app.bot.setup import create_dispatcher
 from app.bot.setup import create_storage
 from app.bot.setup import wait_for_inflight_updates
 from app.core.config import AppSettings
@@ -149,19 +155,49 @@ def test_create_dispatcher_can_be_called_more_than_once_per_process() -> None:
     singleton router would trigger on the second ``create_dispatcher()``
     call in one process.
     """
-    import httpx
-    from aiogram.fsm.storage.memory import MemoryStorage
-    from sqlalchemy.ext.asyncio import AsyncSession
-    from sqlalchemy.ext.asyncio import async_sessionmaker
-
-    from app.bot.setup import create_dispatcher
-
     factory = async_sessionmaker(class_=AsyncSession)
     client = httpx.AsyncClient()
     client_factory = stub_client_factory()
     create_dispatcher(MemoryStorage(), factory, client, 50, client_factory)
     # must not raise
     create_dispatcher(MemoryStorage(), factory, client, 50, client_factory)
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_preserves_another_close_hook_already_registered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+
+    class Storage(MemoryStorage):
+        async def close(self) -> None:
+            events.append("storage_closed")
+            await super().close()
+
+    async def close() -> None:
+        events.append("custom_close_hook")
+
+    original_init = Dispatcher.__init__
+
+    def init(dispatcher: Dispatcher, **kwargs: Any) -> None:
+        original_init(dispatcher, **kwargs)
+        dispatcher.shutdown.register(close)
+        # A separate hook may appear before the FSM callback.
+        handlers = dispatcher.shutdown.handlers
+        handlers.insert(0, handlers.pop())
+
+    monkeypatch.setattr(Dispatcher, "__init__", init)
+    async with httpx.AsyncClient() as client:
+        dispatcher = create_dispatcher(
+            Storage(),
+            async_sessionmaker(class_=AsyncSession),
+            client,
+            50,
+            stub_client_factory(),
+        )
+        await dispatcher.emit_shutdown()
+
+    assert events == ["custom_close_hook"]
 
 
 # --- InFlightUpdatesTracker / wait_for_inflight_updates ------------------
