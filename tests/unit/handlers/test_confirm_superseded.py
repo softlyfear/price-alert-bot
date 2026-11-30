@@ -42,14 +42,42 @@ async def test_delayed_confirmation_preserves_new_dialog(
     error: Exception | None,
     new_dialog: str,
 ) -> None:
+    await _assert_superseded(card_dialog, card_service, error, new_dialog, "link")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome",
+    ["success", DuplicateAlertError(), ProductLimitExceededError(50), None],
+    ids=["success", "duplicate", "limit", "gone"],
+)
+@pytest.mark.parametrize("new_dialog", ["add", "confirm"])
+async def test_delayed_card_confirmation_preserves_new_dialog(
+    card_dialog: _Dialog,
+    card_service: MagicMock,
+    outcome: str | Exception | None,
+    new_dialog: str,
+) -> None:
+    await _assert_superseded(card_dialog, card_service, outcome, new_dialog, "card")
+
+
+async def _assert_superseded(
+    card_dialog: _Dialog,
+    card_service: MagicMock,
+    outcome: str | Exception | None,
+    new_dialog: str,
+    entry: str,
+) -> None:
     entered = asyncio.Event()
     release = asyncio.Event()
 
-    async def delayed(*args: object, **kwargs: object) -> Alert:
+    async def delayed(*args: object, **kwargs: object) -> Alert | None:
         entered.set()
         await release.wait()
-        if error is not None:
-            raise error
+        if isinstance(outcome, Exception):
+            raise outcome
+        if entry == "card" and outcome is None:
+            return None
         return Alert(
             id=1,
             user_id=1,
@@ -58,8 +86,14 @@ async def test_delayed_confirmation_preserves_new_dialog(
             direction=AlertDirection.below,
         )
 
-    card_service.add_tracking.side_effect = delayed
-    await card_dialog.set_state(AddProduct.confirming.state, _CONFIRMING_DATA.copy())
+    draft = _CONFIRMING_DATA.copy()
+    if entry == "card":
+        del draft["link_message_id"]
+        draft["product_id"] = 47
+        card_service.add_alert_to_existing_product.side_effect = delayed
+    else:
+        card_service.add_tracking.side_effect = delayed
+    await card_dialog.set_state(AddProduct.confirming.state, draft)
     task = asyncio.create_task(card_dialog.press(CB_ADD_CONFIRM, message_id=_CARD_ID))
     try:
         async with asyncio.timeout(5):
@@ -76,6 +110,7 @@ async def test_delayed_confirmation_preserves_new_dialog(
             elif new_dialog == "add":
                 await card_dialog.command("add")
                 assert await card_dialog.state() == AddProduct.waiting_link.state
+                assert "product_id" not in await card_dialog.data()
             elif new_dialog == "edit":
                 await card_dialog.set_state(
                     EditAlert.waiting_target_price.state,
@@ -96,9 +131,9 @@ async def test_delayed_confirmation_preserves_new_dialog(
         assert await card_dialog.data() == expected_data
         requests = card_dialog.requests[base:]
         answers = [r for r in requests if isinstance(r, AnswerCallbackQuery)]
-        assert len(answers) == 1
+        assert [(a.text, a.show_alert) for a in answers] == [(None, None)]
         sent = [r for r in requests if isinstance(r, SendMessage)]
-        if error is None:
+        if outcome == "success" or (entry == "link" and outcome is None):
             assert len(sent) == 1
             assert sent[0].text == (
                 "Отслеживание добавлено: Кроссовки <b>x*.\n"

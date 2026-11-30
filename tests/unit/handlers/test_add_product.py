@@ -339,6 +339,7 @@ async def _at_waiting_price(dialog: _Dialog) -> None:
             "article": 12345678,
             "product_name": _NAME,
             "current_price": _PRICE,
+            "link_message_id": 77,
         },
     )
 

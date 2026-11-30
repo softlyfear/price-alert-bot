@@ -96,11 +96,18 @@ _KEY_WB_SIZE_ID = "wb_size_id"
 _KEY_WB_SIZE_NAME = "wb_size_name"
 _KEY_PRICE_UNKNOWN = "price_unknown"
 _KEY_DIRECTION = "direction"
+_KEY_PRODUCT_ID = "product_id"
+_MAX_PRODUCT_ID = 2_147_483_647  # Same range as the product-card callbacks.
 
 
 class _SizeKwargs(TypedDict):
     wb_size_id: NotRequired[int]
     wb_size_name: NotRequired[str | None]
+
+
+class _DraftSource(Enum):
+    link = "link"
+    stale = "stale"
 
 
 # aiogram's marker for "use the bot-wide parse_mode"; same as ``answer`` default.
@@ -311,6 +318,19 @@ def _draft_size(data: dict[str, Any]) -> tuple[int, str | None] | None:
     return size_id, size_name
 
 
+def _draft_source(data: dict[str, Any]) -> int | _DraftSource:
+    # A malformed explicit binding must never fall through to product creation.
+    if _KEY_PRODUCT_ID in data:
+        product_id = data[_KEY_PRODUCT_ID]
+        if type(product_id) is int and 0 < product_id <= _MAX_PRODUCT_ID:
+            return product_id
+        return _DraftSource.stale
+    link_message_id = data.get(_KEY_LINK_MESSAGE_ID)
+    if type(link_message_id) is int and link_message_id > 0:
+        return _DraftSource.link
+    return _DraftSource.stale
+
+
 async def enter_price_step(
     state: FSMContext,
     marketplace: Marketplace,
@@ -322,6 +342,7 @@ async def enter_price_step(
     wb_size_id: int = 0,
     wb_size_name: str | None = None,
     price_unknown: bool = False,
+    product_id: int | None = None,
 ) -> None:
     """Move the dialog to the threshold step with the product draft in FSM.
 
@@ -330,21 +351,22 @@ async def enter_price_step(
     product the marketplace currently has no price for: the direction cannot
     be derived from an amount, so the dialog asks for it explicitly (PAB-136).
     """
-    await state.update_data(
-        {
-            _KEY_MARKETPLACE: marketplace.value,
-            _KEY_ARTICLE: article,
-            _KEY_NAME: name,
-            _KEY_CURRENT_PRICE: price,
-            _KEY_WB_SIZE_ID: wb_size_id,
-            _KEY_WB_SIZE_NAME: wb_size_name,
-            _KEY_PRICE_UNKNOWN: price_unknown,
-            _KEY_DIRECTION: None,
-            _KEY_PRICE_FETCHED_AT: (
-                price_fetched_at.isoformat() if price_fetched_at is not None else None
-            ),
-        }
-    )
+    draft = {
+        _KEY_MARKETPLACE: marketplace.value,
+        _KEY_ARTICLE: article,
+        _KEY_NAME: name,
+        _KEY_CURRENT_PRICE: price,
+        _KEY_WB_SIZE_ID: wb_size_id,
+        _KEY_WB_SIZE_NAME: wb_size_name,
+        _KEY_PRICE_UNKNOWN: price_unknown,
+        _KEY_DIRECTION: None,
+        _KEY_PRICE_FETCHED_AT: (
+            price_fetched_at.isoformat() if price_fetched_at is not None else None
+        ),
+    }
+    if product_id is not None:
+        draft[_KEY_PRODUCT_ID] = product_id
+    await state.update_data(draft)
     await state.set_state(AddProduct.waiting_target_price)
 
 
@@ -765,6 +787,13 @@ def create_router() -> Router:
         """Convert rubles to kopecks and show the confirmation step."""
         if message.text is None:
             return
+        data = await state.get_data()
+        if _draft_source(data) is _DraftSource.stale:
+            await state.clear()
+            await message.answer(
+                texts.ADD_STALE_TEXT, reply_markup=main_menu_keyboard()
+            )
+            return
         try:
             target_price = rubles_to_kopecks(message.text[:MAX_TEXT_LENGTH])
         except InvalidPriceInputError:
@@ -772,7 +801,6 @@ def create_router() -> Router:
                 texts.ADD_PRICE_INVALID_TEXT, reply_markup=cancel_keyboard()
             )
             return
-        data = await state.get_data()
         name = data.get(_KEY_NAME)
         current_price = data.get(_KEY_CURRENT_PRICE)
         size = _draft_size(data)
@@ -841,7 +869,8 @@ def create_router() -> Router:
         target_price = data.get(_KEY_TARGET_PRICE)
         size = _draft_size(data)
         if (
-            data.get(_KEY_PRICE_UNKNOWN) is not True
+            _draft_source(data) is _DraftSource.stale
+            or data.get(_KEY_PRICE_UNKNOWN) is not True
             or not isinstance(name, str)
             or not isinstance(target_price, int)
             or size is None
@@ -907,13 +936,17 @@ def create_router() -> Router:
     async def on_confirm(
         callback: CallbackQuery, state: FSMContext, tracking: TrackingService
     ) -> None:
-        """Create the product and the alert for the pressing user only."""
+        """Confirm the draft's operation for the pressing user only."""
         data = await state.get_data()
         if (
             not isinstance(callback.message, Message)
             or data.get(_KEY_CONFIRM_MESSAGE_ID) != callback.message.message_id
         ):
             await callback.answer(texts.ADD_OLD_CARD_ALERT_TEXT, show_alert=True)
+            return
+        source = _draft_source(data)
+        if source is _DraftSource.stale:
+            await _finish(callback, state, texts.ADD_STALE_TEXT)
             return
         try:
             marketplace = Marketplace(data[_KEY_MARKETPLACE])
@@ -947,20 +980,28 @@ def create_router() -> Router:
                 await _finish(callback, state, texts.ADD_STALE_TEXT)
                 return
         try:
-            size_kwargs: _SizeKwargs = (
-                {"wb_size_id": size[0], "wb_size_name": size[1]} if size[0] else {}
-            )
-            alert = await tracking.add_tracking(
-                callback.from_user.id,
-                marketplace,
-                article,
-                name,
-                current_price,
-                target_price,
-                price_fetched_at=_parse_fetched_at(data.get(_KEY_PRICE_FETCHED_AT)),
-                **size_kwargs,
-                **direction_kwargs,
-            )
+            if isinstance(source, int):
+                direction = direction_kwargs.get("direction") or choose_direction(
+                    current_price, target_price
+                )
+                alert = await tracking.add_alert_to_existing_product(
+                    callback.from_user.id, source, target_price, direction=direction
+                )
+            else:
+                size_kwargs: _SizeKwargs = (
+                    {"wb_size_id": size[0], "wb_size_name": size[1]} if size[0] else {}
+                )
+                alert = await tracking.add_tracking(
+                    callback.from_user.id,
+                    marketplace,
+                    article,
+                    name,
+                    current_price,
+                    target_price,
+                    price_fetched_at=_parse_fetched_at(data.get(_KEY_PRICE_FETCHED_AT)),
+                    **size_kwargs,
+                    **direction_kwargs,
+                )
         except ProductLimitExceededError as exc:
             if not await _confirmation_is_current(state, callback.message.message_id):
                 await callback.answer()
@@ -991,6 +1032,13 @@ def create_router() -> Router:
                 return
             await _finish(callback, state, texts.ADD_TARGET_EQUALS_RESTART_TEXT)
         else:
+            current = await _confirmation_is_current(state, callback.message.message_id)
+            if alert is None:
+                if current:
+                    await _finish(callback, state, texts.PRODUCT_ALREADY_GONE_TEXT)
+                else:
+                    await callback.answer()
+                return
             text = texts.added_text(
                 name,
                 target_price,
@@ -999,7 +1047,7 @@ def create_router() -> Router:
                 wb_size_name=size[1],
                 price_unknown=price_unknown,
             )
-            if await _confirmation_is_current(state, callback.message.message_id):
+            if current:
                 await _finish(callback, state, text)
             else:
                 await reply_to_callback(callback, text)

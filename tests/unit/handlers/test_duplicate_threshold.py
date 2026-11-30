@@ -9,7 +9,10 @@ Both entries of the add dialog (a link typed after ``/add`` and the card button
 from __future__ import annotations
 
 from typing import Any
+from typing import cast
+from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from unittest.mock import call
 
 import pytest
 from aiogram.methods import AnswerCallbackQuery
@@ -75,11 +78,17 @@ async def _confirm_card(dialog: _Dialog, amount: str) -> int:
 
 async def _at_duplicate(dialog: _Dialog, service: MagicMock, entry: str) -> int:
     """Run the dialog up to the duplicate screen; return the card id it edited."""
-    service.add_tracking.side_effect = [DuplicateAlertError(), _ADDED]
+    _operation(service, entry).side_effect = [DuplicateAlertError(), _ADDED]
     await _open_dialog(dialog, service, entry)
     card_id = await _confirm_card(dialog, "1500")
     await dialog.press(CB_ADD_CONFIRM, message_id=card_id)
     return card_id
+
+
+def _operation(service: MagicMock, entry: str) -> AsyncMock:
+    if entry == "card":
+        return cast(AsyncMock, service.add_alert_to_existing_product)
+    return cast(AsyncMock, service.add_tracking)
 
 
 @pytest.mark.asyncio
@@ -118,7 +127,13 @@ async def test_duplicate_keeps_the_amount_step_and_the_draft_of_the_product(
         "product_name": name,
         "current_price": price,
     }
-    assert len(card_service.add_tracking.await_args_list) == 1
+    assert len(_operation(card_service, entry).await_args_list) == 1
+    if entry == "card":
+        assert data["product_id"] == PRODUCT_ID
+        card_service.add_tracking.assert_not_called()
+    else:
+        assert "product_id" not in data
+        card_service.add_alert_to_existing_product.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -143,10 +158,18 @@ async def test_new_amount_after_a_duplicate_is_added_with_that_amount(
     new_card_id = await _confirm_card(card_dialog, "1200")
     await card_dialog.press(CB_ADD_CONFIRM, message_id=new_card_id)
 
-    assert [c.args for c in card_service.add_tracking.await_args_list] == [
-        (_USER, Marketplace.wb, DB_ARTICLE, name, price, 150_000),
-        (_USER, Marketplace.wb, DB_ARTICLE, name, price, 120_000),
-    ]
+    if entry == "card":
+        assert card_service.add_alert_to_existing_product.await_args_list == [
+            call(_USER, PRODUCT_ID, 150_000, direction=AlertDirection.below),
+            call(_USER, PRODUCT_ID, 120_000, direction=AlertDirection.below),
+        ]
+        card_service.add_tracking.assert_not_called()
+    else:
+        assert [c.args for c in card_service.add_tracking.await_args_list] == [
+            (_USER, Marketplace.wb, DB_ARTICLE, name, price, 150_000),
+            (_USER, Marketplace.wb, DB_ARTICLE, name, price, 120_000),
+        ]
+        card_service.add_alert_to_existing_product.assert_not_called()
     assert await card_dialog.state() is None
     assert card_dialog.sent[-1].text.startswith("Отслеживание добавлено")
 
@@ -157,7 +180,7 @@ async def test_second_duplicate_in_a_row_keeps_the_dialog_open_again(
     card_dialog: _Dialog, card_service: MagicMock, entry: str, name: str, price: int
 ) -> None:
     await _at_duplicate(card_dialog, card_service, entry)
-    card_service.add_tracking.side_effect = DuplicateAlertError()
+    _operation(card_service, entry).side_effect = DuplicateAlertError()
 
     new_card_id = await _confirm_card(card_dialog, "1200")
     await card_dialog.press(CB_ADD_CONFIRM, message_id=new_card_id)
@@ -183,20 +206,49 @@ async def test_product_limit_still_ends_the_dialog_with_the_main_menu(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["add", "card"])
 async def test_duplicate_screen_is_not_shown_to_a_stale_confirmation_card(
-    card_dialog: _Dialog, card_service: MagicMock
+    card_dialog: _Dialog, card_service: MagicMock, entry: str
 ) -> None:
-    card_service.add_tracking.side_effect = DuplicateAlertError()
-    await _open_dialog(card_dialog, card_service, "add")
+    _operation(card_service, entry).side_effect = DuplicateAlertError()
+    await _open_dialog(card_dialog, card_service, entry)
     await _confirm_card(card_dialog, "1500")
     before: dict[str, Any] = await card_dialog.data()
+    base = len(card_dialog.callback_answers)
 
     await card_dialog.press(
         CB_ADD_CONFIRM, message_id=before["confirm_message_id"] + 99
     )
 
     card_service.add_tracking.assert_not_called()
-    assert [(a.text, a.show_alert) for a in card_dialog.callback_answers] == [
+    card_service.add_alert_to_existing_product.assert_not_called()
+    assert [(a.text, a.show_alert) for a in card_dialog.callback_answers[base:]] == [
         (texts.ADD_OLD_CARD_ALERT_TEXT, True)
     ]
     assert await card_dialog.data() == before
+
+
+@pytest.mark.asyncio
+async def test_add_command_replaces_card_binding_and_link_confirmation_still_adds(
+    card_dialog: _Dialog,
+    card_service: MagicMock,
+) -> None:
+    card_service.add_tracking.return_value = _ADDED
+    await _open_dialog(card_dialog, card_service, "card")
+    assert (await card_dialog.data())["product_id"] == PRODUCT_ID
+    await _open_dialog(card_dialog, card_service, "add")
+    assert "product_id" not in (await card_dialog.data())
+    card_id = await _confirm_card(card_dialog, "1500")
+
+    await card_dialog.press(CB_ADD_CONFIRM, message_id=card_id)
+
+    assert card_service.add_tracking.await_args.args == (
+        _USER,
+        Marketplace.wb,
+        DB_ARTICLE,
+        _NAME,
+        _PRICE,
+        150_000,
+    )
+    card_service.add_alert_to_existing_product.assert_not_called()
+    assert await card_dialog.state() is None

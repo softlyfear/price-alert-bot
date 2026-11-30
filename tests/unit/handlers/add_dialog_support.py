@@ -301,6 +301,7 @@ _CONFIRMING_DATA: dict[str, Any] = {
     "product_name": _NAME,
     "current_price": _PRICE,
     "target_price": 150_000,
+    "link_message_id": 77,
     "confirm_message_id": _CARD_ID,
 }
 

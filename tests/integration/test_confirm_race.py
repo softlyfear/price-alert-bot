@@ -79,6 +79,7 @@ async def test_second_confirm_tap_does_not_reopen_the_finished_dialog(
                 "product_name": "Шапка",
                 "current_price": 199_000,
                 "target_price": 150_000,
+                "link_message_id": 4,
                 "confirm_message_id": _CARD_ID,
                 "wb_size_id": 0,
                 "wb_size_name": None,

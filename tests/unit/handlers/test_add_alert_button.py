@@ -21,6 +21,8 @@ from aiogram.methods import SendMessage
 from app.bot import texts
 from app.bot.keyboards import CB_ADD_CANCEL
 from app.bot.keyboards import CB_ADD_CONFIRM
+from app.bot.keyboards import AddDirectionCb
+from app.bot.states import AddProduct
 from app.domain.exceptions import ProductLimitExceededError
 from app.models.enums import AlertDirection
 from app.models.enums import Marketplace
@@ -28,6 +30,7 @@ from app.models.enums import ProductFailure
 from tests.unit.conftest import sent_message_id
 from tests.unit.handlers.add_dialog_support import _CARD_ID
 from tests.unit.handlers.add_dialog_support import _CHAT
+from tests.unit.handlers.add_dialog_support import _MAIN_MENU
 from tests.unit.handlers.add_dialog_support import _USER
 from tests.unit.handlers.add_dialog_support import _Dialog
 from tests.unit.handlers.card_dialog_support import ADD_DATA
@@ -46,6 +49,7 @@ from tests.unit.handlers.card_dialog_support import card
 from tests.unit.handlers.card_dialog_support import rows
 
 _DRAFT_FROM_DB: dict[str, Any] = {
+    "product_id": PRODUCT_ID,
     "marketplace": "wb",
     "article": DB_ARTICLE,
     "wb_size_id": 0,
@@ -65,6 +69,7 @@ _START_STATES: list[tuple[str | None, dict[str, Any]]] = [
 
 def _assert_nothing_written_or_fetched(service: MagicMock) -> None:
     service.add_tracking.assert_not_called()
+    service.add_alert_to_existing_product.assert_not_called()
     service.preview.assert_not_called()
     service.change_alert_target.assert_not_called()
     service.find_tracked_product.assert_not_called()
@@ -126,7 +131,9 @@ async def test_press_replaces_whatever_dialog_was_running_and_drops_its_draft(
 async def test_amount_then_confirm_adds_the_threshold_with_the_data_from_the_db(
     card_dialog: _Dialog, card_service: MagicMock
 ) -> None:
-    card_service.add_tracking.return_value.direction = AlertDirection.below
+    card_service.add_alert_to_existing_product.return_value.direction = (
+        AlertDirection.below
+    )
     await card_dialog.press(f"aadd:{PRODUCT_ID}")
 
     await card_dialog.say("1500")
@@ -138,15 +145,10 @@ async def test_amount_then_confirm_adds_the_threshold_with_the_data_from_the_db(
 
     await card_dialog.press(CB_ADD_CONFIRM, message_id=sent_message_id(0))
 
-    card_service.add_tracking.assert_awaited_once_with(
-        _USER,
-        Marketplace.wb,
-        DB_ARTICLE,
-        DB_NAME,
-        DB_PRICE,
-        150_000,
-        price_fetched_at=DB_FETCHED_AT,
+    card_service.add_alert_to_existing_product.assert_awaited_once_with(
+        _USER, PRODUCT_ID, 150_000, direction=AlertDirection.below
     )
+    card_service.add_tracking.assert_not_called()
     card_service.preview.assert_not_called()
     assert await card_dialog.state() is None
 
@@ -167,17 +169,22 @@ async def test_press_on_a_product_without_a_stamp_overwrites_the_foreign_one_wit
 
 
 @pytest.mark.asyncio
-async def test_null_stamp_of_the_product_reaches_add_tracking_as_none(
+async def test_card_confirmation_does_not_write_product_metadata_with_null_stamp(
     card_dialog: _Dialog, card_service: MagicMock
 ) -> None:
     card_service.get_product_card.return_value = card(price_fetched_at=None)
-    card_service.add_tracking.return_value.direction = AlertDirection.below
+    card_service.add_alert_to_existing_product.return_value.direction = (
+        AlertDirection.below
+    )
     await card_dialog.press(f"aadd:{PRODUCT_ID}")
     await card_dialog.say("1500")
 
     await card_dialog.press(CB_ADD_CONFIRM, message_id=sent_message_id(0))
 
-    assert card_service.add_tracking.await_args.kwargs == {"price_fetched_at": None}
+    card_service.add_alert_to_existing_product.assert_awaited_once_with(
+        _USER, PRODUCT_ID, 150_000, direction=AlertDirection.below
+    )
+    card_service.add_tracking.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -210,7 +217,9 @@ async def test_amount_equal_to_the_price_from_the_db_is_refused_and_keeps_the_st
 async def test_product_limit_after_the_button_is_reported_and_clears_the_dialog(
     card_dialog: _Dialog, card_service: MagicMock
 ) -> None:
-    card_service.add_tracking.side_effect = ProductLimitExceededError(37)
+    card_service.add_alert_to_existing_product.side_effect = ProductLimitExceededError(
+        37
+    )
     await card_dialog.press(f"aadd:{PRODUCT_ID}")
     await card_dialog.say("1500")
 
@@ -383,3 +392,87 @@ async def test_press_on_a_card_without_a_price_names_only_an_observed_absence(
     assert "не найден" not in text.lower()
     data = await card_dialog.data()
     assert data["price_unknown"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param({}, id="no-provenance"),
+        pytest.param({"link_message_id": True}, id="boolean-marker"),
+        pytest.param({"link_message_id": "77"}, id="string-marker"),
+        pytest.param({"link_message_id": 0}, id="zero-marker"),
+        pytest.param({"link_message_id": -1}, id="negative-marker"),
+        pytest.param({"link_message_id": None}, id="null-marker"),
+        *[
+            pytest.param({"link_message_id": 77, "product_id": value}, id=label)
+            for label, value in [
+                ("null-id", None),
+                ("boolean-id", True),
+                ("string-id", str(PRODUCT_ID)),
+                ("zero-id", 0),
+                ("negative-id", -1),
+                ("out-of-range-id", 2_147_483_648),
+            ]
+        ],
+    ],
+)
+@pytest.mark.parametrize("step", ["amount", "direction", "confirm"])
+async def test_unproven_or_corrupt_draft_cannot_fall_back_to_link_creation(
+    card_dialog: _Dialog,
+    card_service: MagicMock,
+    source: dict[str, object],
+    step: str,
+) -> None:
+    draft = _DRAFT_FROM_DB.copy()
+    del draft["product_id"]
+    draft.update(source, confirm_message_id=_CARD_ID)
+    if step == "amount":
+        await card_dialog.set_state(AddProduct.waiting_target_price.state, draft)
+        await card_dialog.say("1500")
+    elif step == "direction":
+        draft.update(price_unknown=True, current_price=0, target_price=150_000)
+        await card_dialog.set_state(AddProduct.waiting_direction.state, draft)
+        await card_dialog.press(AddDirectionCb(direction=AlertDirection.above).pack())
+    else:
+        draft.update(target_price=150_000)
+        await card_dialog.set_state(AddProduct.confirming.state, draft)
+        await card_dialog.press(CB_ADD_CONFIRM)
+
+    assert [m.text for m in card_dialog.sent] == [texts.ADD_STALE_TEXT]
+    assert callbacks(card_dialog.sent[0]) == _MAIN_MENU
+    assert await card_dialog.state() is None
+    assert await card_dialog.data() == {}
+    assert [(a.text, a.show_alert) for a in card_dialog.callback_answers] == (
+        [] if step == "amount" else [(None, None)]
+    )
+    _assert_nothing_written_or_fetched(card_service)
+    card_service.get_product_card.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "broken",
+    [
+        pytest.param({"product_name": None}, id="missing-name"),
+        pytest.param({"current_price": "175500"}, id="noninteger-price"),
+        pytest.param({"wb_size_id": -1}, id="invalid-size"),
+    ],
+)
+async def test_valid_card_binding_does_not_bypass_amount_step_snapshot_validation(
+    card_dialog: _Dialog,
+    card_service: MagicMock,
+    broken: dict[str, object],
+) -> None:
+    await card_dialog.set_state(
+        AddProduct.waiting_target_price.state, {**_DRAFT_FROM_DB, **broken}
+    )
+
+    await card_dialog.say("1500")
+
+    assert [m.text for m in card_dialog.sent] == [texts.ADD_STALE_TEXT]
+    assert callbacks(card_dialog.sent[0]) == _MAIN_MENU
+    assert await card_dialog.state() is None
+    assert await card_dialog.data() == {}
+    _assert_nothing_written_or_fetched(card_service)
+    card_service.get_product_card.assert_not_called()

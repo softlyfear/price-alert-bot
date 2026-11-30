@@ -209,6 +209,7 @@ async def test_confirm_without_a_chosen_direction_is_stale(
             "target_price": 150_000,
             "price_unknown": True,
             "direction": None,
+            "link_message_id": 77,
             "confirm_message_id": 5,
         },
     )
@@ -292,6 +293,7 @@ async def test_direction_on_a_draft_without_the_unknown_flag_is_stale(
             "current_price": 0,
             "target_price": 150_000,
             "price_unknown": False,
+            "link_message_id": 77,
             "wb_size_id": 0,
             "wb_size_name": None,
         },
@@ -318,6 +320,7 @@ async def test_confirm_with_an_unknown_direction_value_is_stale(
             "target_price": 150_000,
             "price_unknown": True,
             "direction": "sideways",
+            "link_message_id": 77,
             "confirm_message_id": 5,
         },
     )

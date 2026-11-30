@@ -439,6 +439,7 @@ def create_router() -> Router:
             wb_size_id=product.wb_size_id,
             wb_size_name=product.wb_size_name,
             price_unknown=unavailable,
+            product_id=product.id,
         )
         await edit_callback_message(
             callback,

@@ -263,6 +263,33 @@ class TrackingService:
             )
         return await self._create_alert(user.id, product.id, target_price, chosen)
 
+    async def add_alert_to_existing_product(
+        self,
+        tg_user_id: int,
+        product_id: int,
+        target_price: int,
+        *,
+        direction: AlertDirection,
+    ) -> Alert | None:
+        """Add only to the selected row, keeping the confirmed direction.
+
+        Return None for a missing user or a missing/foreign product. Raise
+        ProductLimitExceededError or DuplicateAlertError on write refusal.
+        Use a fresh session or an existing write transaction. The caller
+        owns commit and rollback.
+        """
+        await self._products.begin_write()
+        user = await self._users.get_by_tg_id(tg_user_id)
+        if user is None:
+            return None
+        product = await self._products.get_by_id_for_user(product_id, user.id)
+        if product is None:
+            return None
+        limit = await self._reached_product_limit(user)
+        if limit is not None and not await self._has_active_alerts(user.id, product.id):
+            raise ProductLimitExceededError(limit)
+        return await self._create_alert(user.id, product.id, target_price, direction)
+
     async def product_limit(self, tg_user_id: int) -> int:
         """Return the caller's effective product limit, creating the user row.
 
@@ -447,6 +474,15 @@ class TrackingService:
         """Personal limit when set (`is not None`), else the global default."""
         return self._max_products if user.product_limit is None else user.product_limit
 
+    async def _reached_product_limit(self, user: User) -> int | None:
+        limit = self._effective_limit(user)
+        active_products = await self._products.count_active_by_user(user.id)
+        return limit if active_products >= limit else None
+
+    async def _has_active_alerts(self, user_id: int, product_id: int) -> bool:
+        alerts = await self._alerts.get_by_user_and_product(user_id, product_id)
+        return any(alert.is_active for alert in alerts)
+
     async def _ensure_within_limit(
         self, user: User, marketplace: Marketplace, article: int, wb_size_id: int = 0
     ) -> None:
@@ -461,18 +497,17 @@ class TrackingService:
         wb_size_id: int = 0,
     ) -> None:
         """Raise when at the limit, unless a candidate is already counted."""
-        limit = self._effective_limit(user)
-        user_id = user.id
-        if await self._products.count_active_by_user(user_id) < limit:
+        limit = await self._reached_product_limit(user)
+        if limit is None:
             return
         for marketplace in marketplaces:
             product = await self._get_by_identity(
-                article, user_id, marketplace, wb_size_id
+                article, user.id, marketplace, wb_size_id
             )
-            if product is not None:
-                alerts = await self._alerts.get_by_user_and_product(user_id, product.id)
-                if any(alert.is_active for alert in alerts):
-                    return
+            if product is not None and await self._has_active_alerts(
+                user.id, product.id
+            ):
+                return
         raise ProductLimitExceededError(limit)
 
     async def _get_by_identity(
