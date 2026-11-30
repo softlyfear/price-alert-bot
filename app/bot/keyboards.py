@@ -22,6 +22,7 @@ from app.domain.money import format_price
 from app.models.alert import Alert
 from app.models.enums import AlertDirection
 from app.models.enums import Marketplace
+from app.models.enums import ProductFailure
 from app.models.product import Product
 from app.services.tracking import ProductPage
 
@@ -326,8 +327,15 @@ def _short_name(name: str) -> str:
     return flat
 
 
+def list_shows_price(product: Product) -> bool:
+    return (
+        product.current_price > 0
+        and product.last_failure is not ProductFailure.out_of_stock
+    )
+
+
 def _product_button_text(product: Product, stale: bool = False) -> str:
-    """List button: a stale marker, an out-of-stock prefix, price and name.
+    """List button: stock status or (possibly stale) price, then the name.
 
     ``stale`` is decided by the screen (PAB-140): the keyboard only renders.
     """
@@ -335,14 +343,11 @@ def _product_button_text(product: Product, stale: bool = False) -> str:
         f"{_short_name(product.product_name)}"
         f"{texts.size_suffix(product.wb_size_id, product.wb_size_name)}"
     )
-    parts = [
-        texts.STALE_PRICE_MARKER if stale else None,
-        texts.availability_short_text(product.last_failure),
-    ]
-    if product.current_price > 0:
-        parts.append(format_price(product.current_price))
-    parts.append(name)
-    return " · ".join(part for part in parts if part is not None)
+    if list_shows_price(product):
+        marker = f"{texts.STALE_PRICE_MARKER} · " if stale else ""
+        return f"{marker}{format_price(product.current_price)} · {name}"
+    status = texts.availability_short_text(product.last_failure)
+    return f"{status} · {name}" if status is not None else name
 
 
 def product_list_keyboard(
@@ -350,8 +355,8 @@ def product_list_keyboard(
 ) -> InlineKeyboardMarkup:
     """One button per product of the page, nav row (if paged), refresh, menu.
 
-    ``stale_ids`` are the products whose price the screen found older than two
-    scheduler cycles (PAB-140); they carry the ``🕓`` prefix.
+    ``stale_ids`` are the products whose visible price the screen found older
+    than two scheduler cycles; only prices can carry the ``🕓`` prefix.
     """
     rows = [
         [

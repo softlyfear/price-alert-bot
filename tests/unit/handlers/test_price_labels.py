@@ -26,7 +26,8 @@ from tests.unit.handlers.card_dialog_support import page_of
 from tests.unit.handlers.card_dialog_support import product
 from tests.unit.handlers.card_dialog_support import rows
 
-_PRICES_LINE = "\nЦены на "
+_DISCLAIMER = "Цена без учёта персональных скидок."
+_PRICED_ROW = f"1{NB}755{NB}₽ · Из базы <b>1"
 
 
 def _at(hour: int, minute: int = 0, *, day: int = 21, second: int = 0) -> datetime:
@@ -100,7 +101,7 @@ async def test_list_label_adds_the_date_when_the_freshest_price_is_not_from_toda
 
 
 @pytest.mark.asyncio
-async def test_list_has_no_label_when_any_shown_product_has_no_stamp(
+async def test_list_keeps_the_disclaimer_but_not_the_time_when_a_shown_price_is_undated(
     card_dialog: _Dialog, card_service: MagicMock
 ) -> None:
     card_service.list_page.return_value = page_of(
@@ -113,8 +114,56 @@ async def test_list_has_no_label_when_any_shown_product_has_no_stamp(
 
     await card_dialog.command("list")
 
-    assert _price_line(card_dialog.sent[0].text) is None
-    assert _PRICES_LINE not in card_dialog.sent[0].text
+    request = card_dialog.sent[0]
+    assert request.text == f"Вы следите за товарами: 3.\n{_DISCLAIMER}"
+    assert _product_buttons(request) == [
+        (f"🕓 · {_PRICED_ROW}", "pcard:1"),
+        (_PRICED_ROW, "pcard:2"),
+        (f"🕓 · {_PRICED_ROW}", "pcard:3"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hidden_stamp", [_at(11, 59), None], ids=["newer", "unknown"])
+@pytest.mark.parametrize(
+    ("hidden_price", "hidden_failure", "hidden_label"),
+    [
+        pytest.param(
+            175_500,
+            ProductFailure.out_of_stock,
+            "Нет в наличии · Из базы <b>1",
+            id="out-of-stock",
+        ),
+        pytest.param(0, ProductFailure.blocked, "Из базы <b>1", id="no-amount"),
+    ],
+)
+async def test_list_time_ignores_the_stamp_of_a_hidden_price_on_a_mixed_page(
+    card_dialog: _Dialog,
+    card_service: MagicMock,
+    hidden_stamp: datetime | None,
+    hidden_price: int,
+    hidden_failure: ProductFailure,
+    hidden_label: str,
+) -> None:
+    hidden = product(11, hidden_stamp)
+    hidden.current_price = hidden_price
+    hidden.last_failure = hidden_failure
+    priced = product(12, _at(11, 45))
+    priced.last_failure = ProductFailure.blocked
+    card_service.list_page.return_value = page_of(
+        [hidden, priced], page=2, pages=2, total=12
+    )
+
+    await card_dialog.press("lpage:2")
+
+    request = card_dialog.edits[0]
+    assert request.text == (
+        f"Вы следите за товарами: 12. Стр. 2/2.\nЦены на 14:45\n{_DISCLAIMER}"
+    )
+    assert _product_buttons(request) == [
+        (hidden_label, "pcard:11"),
+        (_PRICED_ROW, "pcard:12"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -140,17 +189,18 @@ async def test_list_marks_a_price_that_missed_two_scheduler_cycles(
         [
             product(1, _at(11, 29, second=59)),  # 1801 s old: stale
             product(2, _at(11, 30)),  # exactly 1800 s old: still fresh
+            product(3, _at(11, 30, second=1)),  # 1799 s old: still fresh
         ]
     )
 
     await card_dialog.command("list")
 
     buttons = _product_buttons(card_dialog.sent[0])
-    assert buttons[0] == (
-        f"{texts.STALE_PRICE_MARKER} · 1{NB}755{NB}₽ · Из базы <b>1",
-        "pcard:1",
-    )
-    assert buttons[1] == (f"1{NB}755{NB}₽ · Из базы <b>1", "pcard:2")
+    assert buttons == [
+        (f"🕓 · {_PRICED_ROW}", "pcard:1"),
+        (_PRICED_ROW, "pcard:2"),
+        (_PRICED_ROW, "pcard:3"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -197,19 +247,24 @@ async def test_list_does_not_mark_a_product_without_a_price_stamp(
 
 
 @pytest.mark.asyncio
-async def test_list_marks_a_stale_out_of_stock_product_after_the_marker(
+async def test_list_with_no_visible_prices_shows_no_time_disclaimer_or_stale_marker(
     card_dialog: _Dialog, card_service: MagicMock
 ) -> None:
     stale = product(1, _at(10, 0))
     stale.last_failure = ProductFailure.out_of_stock
-    card_service.list_page.return_value = page_of([stale])
+    unknown = product(2, _at(11, 0))
+    unknown.current_price = 0
+    unknown.last_failure = ProductFailure.blocked
+    card_service.list_page.return_value = page_of([stale, unknown])
 
     await card_dialog.command("list")
 
-    assert rows(card_dialog.sent[0])[0][0] == (
-        f"{texts.STALE_PRICE_MARKER} · Нет в наличии · 1{NB}755{NB}₽ · Из базы <b>1",
-        "pcard:1",
-    )
+    request = card_dialog.sent[0]
+    assert request.text == "Вы следите за товарами: 2."
+    assert _product_buttons(request) == [
+        ("Нет в наличии · Из базы <b>1", "pcard:1"),
+        ("Из базы <b>1", "pcard:2"),
+    ]
 
 
 def test_stale_marker_does_not_crash_when_the_interval_overflows_timedelta() -> None:

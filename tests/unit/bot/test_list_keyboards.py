@@ -116,24 +116,34 @@ def test_list_button_of_a_failed_product_shows_the_plain_last_price(
     assert button.callback_data == "pcard:7"
 
 
-def test_list_button_of_an_out_of_stock_product_keeps_the_status_and_price() -> None:
+def test_list_button_of_an_out_of_stock_product_replaces_the_price_with_status() -> (
+    None
+):
     product = _product(7, "Кроссовки", 199_000)
     product.last_failure = ProductFailure.out_of_stock
 
     button = product_list_keyboard(_page([product])).inline_keyboard[0][0]
 
-    assert button.text == f"Нет в наличии · 1{_NB}990{_NB}₽ · Кроссовки"
+    assert (button.text, button.callback_data) == (
+        "Нет в наличии · Кроссовки",
+        "pcard:7",
+    )
 
 
-def test_list_button_marks_a_stale_price_before_the_out_of_stock_status() -> None:
+def test_list_button_keeps_the_size_but_not_the_stale_price_for_out_of_stock() -> None:
     product = _product(7, "Кроссовки", 199_000)
     product.last_failure = ProductFailure.out_of_stock
+    product.wb_size_id = 56
+    product.wb_size_name = "42"
 
     button = product_list_keyboard(_page([product]), stale_ids={7}).inline_keyboard[0][
         0
     ]
 
-    assert button.text == f"🕓 · Нет в наличии · 1{_NB}990{_NB}₽ · Кроссовки"
+    assert (button.text, button.callback_data) == (
+        "Нет в наличии · Кроссовки · Размер: 42",
+        "pcard:7",
+    )
 
 
 def test_list_button_of_a_product_that_is_not_stale_has_no_marker() -> None:

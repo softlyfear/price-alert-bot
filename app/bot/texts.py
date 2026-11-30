@@ -563,14 +563,23 @@ def marketplace_title(marketplace: Marketplace) -> str:
             assert_never(marketplace)
 
 
-def list_text(total: int, page: int, pages: int, price_label: str | None = None) -> str:
+def list_text(
+    total: int,
+    page: int,
+    pages: int,
+    price_label: str | None = None,
+    *,
+    has_visible_prices: bool = True,
+) -> str:
     """Header of the product list; names the page when there are several.
 
-    ``price_label`` is the time of the oldest shown price (``price_time_label``).
+    ``price_label`` is the time of the freshest shown price, when known for all.
     """
     head = f"Вы следите за товарами: {total}."
     if pages > 1:
         head = f"{head} Стр. {page}/{pages}."
+    if not has_visible_prices:
+        return head
     prices_line = f"Цены на {price_label}\n" if price_label is not None else ""
     return f"{head}\n{prices_line}{PRICE_DISCLAIMER_SHORT}."
 

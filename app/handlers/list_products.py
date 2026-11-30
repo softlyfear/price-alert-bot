@@ -48,6 +48,7 @@ from app.bot.keyboards import ProductRemoveCb
 from app.bot.keyboards import cancel_keyboard
 from app.bot.keyboards import duplicate_exit_keyboard
 from app.bot.keyboards import edit_cancel_keyboard
+from app.bot.keyboards import list_shows_price
 from app.bot.keyboards import main_menu_keyboard
 from app.bot.keyboards import nav_keyboard
 from app.bot.keyboards import no_buttons_keyboard
@@ -88,34 +89,39 @@ async def _list_screen(
     """Text and keyboard of one list page, shared by /list, the menu and paging.
 
     ``page`` is user input; the service clamps it to the existing pages. The
-    header names the freshest price of the shown page (PAB-140); a product whose
-    price missed two scheduler cycles stays visible through its button prefix,
-    so the single header time does not hide it.
+    header and button markers describe only the prices visible on that page.
     """
     product_page = await tracking.list_page(user_id, page)
     if not product_page.products:
         return texts.LIST_EMPTY_TEXT, product_list_keyboard(product_page)
     now = datetime.now(UTC)
-    stamps = [product.price_fetched_at for product in product_page.products]
+    priced_products = [
+        product for product in product_page.products if list_shows_price(product)
+    ]
+    stamps = [product.price_fetched_at for product in priced_products]
     price_label = (
         texts.price_time_label(
             max(stamp for stamp in stamps if stamp is not None),
             now,
             display_timezone,
         )
-        if all(stamp is not None for stamp in stamps)
+        if stamps and all(stamp is not None for stamp in stamps)
         else None
     )
     stale_ids = {
         product.id
-        for product in product_page.products
+        for product in priced_products
         if texts.stale_price_short_text(product.price_fetched_at, now, interval_seconds)
         is not None
     }
     keyboard = product_list_keyboard(product_page, stale_ids=stale_ids)
     return (
         texts.list_text(
-            product_page.total, product_page.page, product_page.pages, price_label
+            product_page.total,
+            product_page.page,
+            product_page.pages,
+            price_label,
+            has_visible_prices=bool(priced_products),
         ),
         keyboard,
     )
