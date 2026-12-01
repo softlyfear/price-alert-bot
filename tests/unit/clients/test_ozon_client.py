@@ -715,6 +715,10 @@ def _raw_json_object(*pairs: tuple[str, bytes]) -> bytes:
     )
 
 
+def _json_bytes(value: object) -> bytes:
+    return json.dumps(value, ensure_ascii=False).encode()
+
+
 def _stock_body_with_repeated_cart(
     states: dict[str, str], first: str, second: str
 ) -> bytes:
@@ -732,6 +736,7 @@ async def _run_stock(body: bytes) -> _Run:
     ]
     assert run.access.get_calls == 1
     assert run.access.invalidated == []
+    assert not run.session.closed
     return run
 
 
@@ -745,6 +750,289 @@ def _assert_stock_bad_payload(result: MarketplaceFetchResult) -> None:
     assert isinstance(result, MarketplaceFetchFailure)
     assert result.reason is FetchFailureReason.bad_payload
     assert result.product_name is None
+
+
+# --- shared response ambiguity (PAB-150) ---------------------------------
+
+
+_AVAILABLE_PRICE = '{"isAvailable":true,"price":"659\u2009₽","cardPrice":"599\u2009₽"}'
+_UNAVAILABLE_PRICE = (
+    '{"isAvailable":false,"price":"659\u2009₽","cardPrice":"599\u2009₽"}'
+)
+
+
+class _ResponseCase(NamedTuple):
+    states: dict[str, str]
+    outcome: MarketplaceFetchResult
+
+
+@pytest.fixture(params=["priced", "stock-without-price", "stock-with-false"])
+def response_case(
+    request: pytest.FixtureRequest, stock_states: dict[str, str]
+) -> _ResponseCase:
+    if request.param == "priced":
+        stock_states[_STOCK_PRICE] = _AVAILABLE_PRICE
+        return _ResponseCase(
+            stock_states, MarketplaceProductData(name=_STOCK_NAME, price=59_900)
+        )
+    if request.param == "stock-with-false":
+        stock_states[_STOCK_PRICE] = _UNAVAILABLE_PRICE
+    return _ResponseCase(
+        stock_states,
+        MarketplaceFetchFailure(
+            reason=FetchFailureReason.out_of_stock,
+            detail="stock subscription confirmed",
+            product_name=_STOCK_NAME,
+        ),
+    )
+
+
+def _ordered_repeat(valid: bytes, other: bytes, order: str) -> tuple[bytes, bytes]:
+    return {
+        "valid-first": (valid, other),
+        "valid-last": (other, valid),
+        "identical": (valid, valid),
+    }[order]
+
+
+def _repeated_member(
+    members: dict[str, object], key: str, values: tuple[bytes, bytes]
+) -> bytes:
+    return _raw_json_object(
+        *((name, _json_bytes(value)) for name, value in members.items() if name != key),
+        *((key, value) for value in values),
+    )
+
+
+@pytest.mark.asyncio
+async def test_unique_response_yields_expected_outcome(
+    response_case: _ResponseCase,
+) -> None:
+    run = await _run_stock(_stock_body(response_case.states))
+
+    assert run.result == response_case.outcome
+
+
+@pytest.mark.asyncio
+async def test_unique_but_foreign_sku_is_rejected(
+    response_case: _ResponseCase,
+) -> None:
+    run = await _run_stock(
+        _stock_body(response_case.states | {_STOCK_SKU: '{"copyText":"2"}'})
+    )
+
+    assert run.result == _failure(FetchFailureReason.bad_payload, "article mismatch")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["valid-first", "valid-last", "identical"])
+async def test_repeated_root_widget_states_cannot_establish_outcome(
+    response_case: _ResponseCase, order: str
+) -> None:
+    other_states = response_case.states | {_STOCK_SKU: '{"copyText":"2"}'}
+    values = _ordered_repeat(
+        _json_bytes(response_case.states), _json_bytes(other_states), order
+    )
+    run = await _run_stock(_repeated_member({}, "widgetStates", values))
+
+    _assert_stock_bad_payload(run.result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["valid-first", "valid-last", "identical"])
+@pytest.mark.parametrize(
+    ("key", "alternate"),
+    [
+        pytest.param(_STOCK_SKU, '{"copyText":"2"}', id="sku"),
+        pytest.param(_STOCK_HEADING, '{"title":"Другой заголовок"}', id="heading"),
+    ],
+)
+async def test_repeated_full_identity_widget_key_cannot_establish_outcome(
+    response_case: _ResponseCase,
+    key: str,
+    alternate: str,
+    order: str,
+) -> None:
+    values = _ordered_repeat(
+        _json_bytes(response_case.states[key]), _json_bytes(alternate), order
+    )
+    widgets = _repeated_member(dict(response_case.states), key, values)
+    run = await _run_stock(_raw_json_object(("widgetStates", widgets)))
+
+    _assert_stock_bad_payload(run.result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["valid-first", "valid-last", "identical"])
+@pytest.mark.parametrize(
+    ("key", "field", "alternate"),
+    [
+        pytest.param(_STOCK_SKU, "copyText", "2", id="copyText"),
+        pytest.param(_STOCK_HEADING, "title", "Другой заголовок", id="title"),
+    ],
+)
+async def test_repeated_read_identity_field_cannot_establish_outcome(
+    response_case: _ResponseCase,
+    key: str,
+    field: str,
+    alternate: str,
+    order: str,
+) -> None:
+    state: dict[str, object] = json.loads(response_case.states[key])
+    values = _ordered_repeat(_json_bytes(state[field]), _json_bytes(alternate), order)
+    run = await _run_stock(
+        _stock_body(
+            response_case.states
+            | {key: _repeated_member(state, field, values).decode()}
+        )
+    )
+
+    _assert_stock_bad_payload(run.result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["valid-first", "valid-last", "identical"])
+@pytest.mark.parametrize(
+    "price", [_AVAILABLE_PRICE, _UNAVAILABLE_PRICE], ids=["priced", "stock"]
+)
+async def test_repeated_full_price_widget_key_cannot_establish_outcome(
+    stock_states: dict[str, str], price: str, order: str
+) -> None:
+    alternate = price.replace("599", "399")
+    values = _ordered_repeat(_json_bytes(price), _json_bytes(alternate), order)
+    widgets = _repeated_member(dict(stock_states), _STOCK_PRICE, values)
+
+    run = await _run_stock(_raw_json_object(("widgetStates", widgets)))
+
+    _assert_stock_bad_payload(run.result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["valid-first", "valid-last", "identical"])
+@pytest.mark.parametrize(
+    "price", [_AVAILABLE_PRICE, _UNAVAILABLE_PRICE], ids=["priced", "stock"]
+)
+@pytest.mark.parametrize(
+    ("field", "available_alternate", "unavailable_alternate"),
+    [
+        ("isAvailable", False, True),
+        ("price", "359\u2009₽", "359\u2009₽"),
+        ("cardPrice", "399\u2009₽", "399\u2009₽"),
+    ],
+)
+async def test_repeated_read_price_field_cannot_establish_outcome(
+    stock_states: dict[str, str],
+    price: str,
+    field: str,
+    available_alternate: object,
+    unavailable_alternate: object,
+    order: str,
+) -> None:
+    state: dict[str, object] = json.loads(price)
+    alternate = available_alternate if state["isAvailable"] else unavailable_alternate
+    values = _ordered_repeat(_json_bytes(state[field]), _json_bytes(alternate), order)
+    stock_states[_STOCK_PRICE] = _repeated_member(state, field, values).decode()
+
+    run = await _run_stock(_stock_body(stock_states))
+
+    _assert_stock_bad_payload(run.result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key",
+    [
+        _STOCK_SKU,
+        _STOCK_HEADING,
+        _STOCK_PRICE,
+    ],
+)
+async def test_two_distinct_full_names_of_a_price_component_are_ambiguous(
+    stock_states: dict[str, str], key: str
+) -> None:
+    stock_states[_STOCK_PRICE] = _AVAILABLE_PRICE
+    stock_states[f"{key}-extra"] = stock_states[key]
+
+    run = await _run_stock(_stock_body(stock_states))
+
+    component = key.split("-", 1)[0]
+    assert run.result == _failure(
+        FetchFailureReason.bad_payload, f"{component} ambiguous"
+    )
+
+
+@pytest.mark.asyncio
+async def test_unrelated_repeats_and_nested_read_field_names_do_not_change_outcome(
+    response_case: _ResponseCase,
+) -> None:
+    states = response_case.states
+    nested = (
+        ',"unused":1,"unused":2,"ignored":'
+        '{"copyText":"2","copyText":"3","title":"xx","title":"yy",'
+        '"isAvailable":false,"isAvailable":true,"price":"bad","price":"worse",'
+        '"cardPrice":"bad","cardPrice":"worse","widgetStates":{},"widgetStates":[]}}'
+    )
+    unread_here = {
+        _STOCK_SKU: ',"title":"xx","title":"yy"',
+        _STOCK_HEADING: ',"copyText":"2","copyText":"3"',
+        _STOCK_PRICE: ',"title":"xx","title":"yy"',
+    }
+    selected_pairs = [
+        (
+            key,
+            _json_bytes(
+                raw if key == _STOCK_CART else raw[:-1] + unread_here[key] + nested
+            ),
+        )
+        for key, raw in states.items()
+    ]
+    prefix_trap_pairs = [
+        (key, _json_bytes(raw))
+        for key in (
+            "webDetailSKUExtra-other",
+            "webProductHeadingExtra-other",
+            _TRAP_KEY,
+        )
+        for raw in ("{}", "{")
+    ]
+    body = _raw_json_object(
+        ("widgetStates", _raw_json_object(*selected_pairs, *prefix_trap_pairs)),
+        ("ignored", b'{"widgetStates":{},"widgetStates":[]}'),
+        ("ignored", b"[]"),
+    )
+
+    run = await _run_stock(body)
+
+    assert run.result == response_case.outcome
+
+
+def _assert_safe_parse_failure(run: _Run, detail: str, *sensitive: str) -> None:
+    assert run.result == _failure(FetchFailureReason.bad_payload, detail)
+    assert [r["level"].name for r in run.records] == ["ERROR"]
+    record = run.records[0]
+    assert record["message"] == f"Ozon article 1: {detail} (bad_payload)"
+    assert record["exception"] is None
+    channels = (str(run.result.model_dump()), repr(run.records))
+    for value in sensitive:
+        assert all(value not in channel for channel in channels)
+
+
+@pytest.mark.asyncio
+async def test_duplicate_read_field_does_not_log_or_return_source_values(
+    response_case: _ResponseCase,
+) -> None:
+    values = ("SYNTHETIC-FIRST-TITLE", "SYNTHETIC-SECOND-TITLE")
+    heading = _repeated_member(
+        {}, "title", (_json_bytes(values[0]), _json_bytes(values[1]))
+    )
+    body = _stock_body(response_case.states | {_STOCK_HEADING: heading.decode()})
+    assert all(value.encode() in body for value in values)
+
+    run = await _run_stock(body)
+
+    _assert_safe_parse_failure(
+        run, "_UnverifiableProductJSON", *values, heading.decode(), body.decode()
+    )
 
 
 @pytest.mark.asyncio
@@ -1125,24 +1413,44 @@ async def test_repeated_root_widget_states_cannot_confirm_stock_subscription(
 
     run = await _run_stock(body)
 
-    assert run.result == _failure(FetchFailureReason.bad_payload, "webPrice missing")
+    _assert_safe_parse_failure(run, "_UnverifiableProductJSON", body.decode())
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["valid-first", "valid-last", "identical"])
 async def test_repeated_full_cart_key_does_not_discard_available_price(
-    stock_states: dict[str, str],
+    stock_states: dict[str, str], order: str
 ) -> None:
-    stock_states[_STOCK_PRICE] = json.dumps(
-        {"isAvailable": True, "price": "659\u2009₽", "cardPrice": "599\u2009₽"}
-    )
-    control = await _run_stock(_stock_body(stock_states))
+    stock_states[_STOCK_PRICE] = _AVAILABLE_PRICE
     valid = stock_states.pop(_STOCK_CART)
+    first, second = {
+        "valid-last": ("{}", valid),
+        "valid-first": (valid, "{}"),
+        "identical": (valid, valid),
+    }[order]
     repeated = await _run_stock(
-        _stock_body_with_repeated_cart(stock_states, "{}", valid)
+        _stock_body_with_repeated_cart(stock_states, first, second)
     )
 
-    assert control.result == MarketplaceProductData(name=_STOCK_NAME, price=59_900)
-    assert repeated.result == control.result
+    assert repeated.result == MarketplaceProductData(name=_STOCK_NAME, price=59_900)
+    assert repeated.records == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("valid_first", [True, False])
+async def test_conflicting_distinct_cart_keys_do_not_discard_available_price(
+    stock_states: dict[str, str], valid_first: bool
+) -> None:
+    stock_states[_STOCK_PRICE] = _AVAILABLE_PRICE
+    valid = stock_states.pop(_STOCK_CART)
+    foreign = _edit_subscription(valid, (*_ACTION, "params", "sku"), "2")
+    first, second = (valid, foreign) if valid_first else (foreign, valid)
+    stock_states.update({_STOCK_CART: first, "webAddToCart-extra": second})
+
+    run = await _run_stock(_stock_body(stock_states))
+
+    assert run.result == MarketplaceProductData(name=_STOCK_NAME, price=59_900)
+    assert run.records == []
 
 
 @pytest.mark.asyncio
@@ -1169,20 +1477,19 @@ async def test_duplicate_unrelated_names_do_not_discard_stock_subscription(
 @pytest.mark.parametrize(
     "secondary_input",
     [
-        pytest.param(b"{", id="decoder-error"),
         pytest.param(b"[]", id="root-is-array"),
         pytest.param(b"{}", id="no-widget-states"),
         pytest.param(b'{"widgetStates":[]}', id="widget-states-is-array"),
     ],
 )
-async def test_unverifiable_secondary_parse_cannot_confirm_stock_subscription(
-    stock_states: dict[str, str],
+async def test_unverifiable_secondary_envelope_shape_cannot_establish_outcome(
+    response_case: _ResponseCase,
     monkeypatch: pytest.MonkeyPatch,
     secondary_input: bytes,
 ) -> None:
     # The current schema would reject these shapes before the secondary parse.
     # Simulate divergence at that decoder only, leaving schema and cart parsing real.
-    body = _stock_body(stock_states)
+    body = _stock_body(response_case.states)
     checked: list[bytes] = []
 
     def decode(raw: str | bytes, **options: Any) -> object:
@@ -1196,7 +1503,48 @@ async def test_unverifiable_secondary_parse_cannot_confirm_stock_subscription(
     run = await _run_stock(body)
 
     assert checked == [body]
-    assert run.result == _failure(FetchFailureReason.bad_payload, "webPrice missing")
+    _assert_safe_parse_failure(run, "_UnverifiableProductJSON", body.decode())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("location", ["envelope", "heading"])
+@pytest.mark.parametrize(
+    "exhausted", [False, True], ids=["decode-error", "recursion-limit"]
+)
+async def test_failed_secondary_decode_does_not_report_outcome_or_exception_text(
+    response_case: _ResponseCase,
+    monkeypatch: pytest.MonkeyPatch,
+    location: str,
+    exhausted: bool,
+) -> None:
+    title = "SYNTHETIC-DECODE-FAILURE-TITLE"
+    heading = _json_bytes({"title": title}).decode()
+    body = _stock_body(response_case.states | {_STOCK_HEADING: heading})
+    checked: list[str | bytes] = []
+    blocked_input = body if location == "envelope" else heading
+    diagnostic = "SYNTHETIC-DECODER-DIAGNOSTIC"
+    error = (
+        RecursionError(diagnostic)
+        if exhausted
+        else json.JSONDecodeError(diagnostic, heading, 0)
+    )
+    assert diagnostic in str(error)
+
+    def decode(raw: str | bytes, **options: Any) -> object:
+        if raw == blocked_input:
+            checked.append(raw)
+            raise error
+        return json.loads(raw, **options)
+
+    monkeypatch.setattr(ozon_module, "json", SimpleNamespace(loads=decode))
+
+    run = await _run_stock(body)
+
+    assert checked == [blocked_input]
+    detail = "RecursionError" if exhausted else "JSONDecodeError"
+    _assert_safe_parse_failure(
+        run, detail, title, diagnostic, str(error), heading, body.decode()
+    )
 
 
 @pytest.mark.asyncio

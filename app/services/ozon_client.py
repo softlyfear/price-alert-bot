@@ -6,6 +6,7 @@ Track cardPrice when available, otherwise price; values are in kopecks.
 
 import asyncio
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -16,7 +17,6 @@ from curl_cffi.requests import Response
 from curl_cffi.requests import exceptions as curl_errors
 from curl_cffi.requests.exceptions import RequestException
 from loguru import logger
-from pydantic import ValidationError
 
 from app.schemas.marketplace import FetchFailureReason
 from app.schemas.marketplace import MarketplaceFetchFailure
@@ -120,21 +120,46 @@ class _JsonObjectPairs(list[tuple[str, object]]):
     """Preserve duplicate names without confusing objects with JSON arrays."""
 
 
-def _has_unique_stock_widget_keys(body: bytes) -> bool:
-    # The validated mapping has already discarded repeated JSON member names.
-    try:
-        root: object = json.loads(body, object_pairs_hook=_JsonObjectPairs)
-    except ValueError, RecursionError:
-        return False
-    if not isinstance(root, _JsonObjectPairs):
-        return False
+class _UnverifiableProductJSON(ValueError):
+    """The source pairs cannot establish unique product data."""
 
+
+def _load_product_object(raw: bytes | str) -> _JsonObjectPairs:
+    value: object = json.loads(raw, object_pairs_hook=_JsonObjectPairs)
+    if not isinstance(value, _JsonObjectPairs):
+        raise _UnverifiableProductJSON
+    return value
+
+
+def _load_widget_pairs(body: bytes) -> _JsonObjectPairs:
+    # The validated mapping has already discarded repeated JSON member names.
+    root = _load_product_object(body)
     widget_states = [value for key, value in root if key == "widgetStates"]
     if len(widget_states) != 1 or not isinstance(widget_states[0], _JsonObjectPairs):
-        return False
+        raise _UnverifiableProductJSON
+    return widget_states[0]
 
-    cart_keys = [key for key, _ in widget_states[0] if key.partition("-")[0] == _CART]
-    return len(cart_keys) == len(set(cart_keys))
+
+def _keys_are_unique(keys: Iterable[str]) -> bool:
+    seen: set[str] = set()
+    for key in keys:
+        if key in seen:
+            return False
+        seen.add(key)
+    return True
+
+
+def _widget_keys_are_unique(pairs: _JsonObjectPairs, *components: str) -> bool:
+    return _keys_are_unique(
+        key for key, _ in pairs if key.partition("-")[0] in components
+    )
+
+
+def _require_unique_state_fields(raw: str, *fields: str) -> None:
+    if not _keys_are_unique(
+        key for key, _ in _load_product_object(raw) if key in fields
+    ):
+        raise _UnverifiableProductJSON
 
 
 class _BodyTooLarge(Exception):
@@ -399,6 +424,9 @@ class OzonClient(BaseMarketplaceClient):
         try:
             parsed = OzonEntrypointResponse.model_validate_json(body)
             states = parsed.widget_states
+            widget_pairs = _load_widget_pairs(body)
+            if not _widget_keys_are_unique(widget_pairs, _HEADING, _PRICE, _SKU):
+                raise _UnverifiableProductJSON
 
             selected: dict[str, str] = {}
             for component in (_HEADING, _PRICE, _SKU):
@@ -418,6 +446,7 @@ class OzonClient(BaseMarketplaceClient):
             sku_raw = selected[_SKU]
 
             sku = OzonDetailSkuState.model_validate_json(sku_raw)
+            _require_unique_state_fields(sku_raw, "copyText")
             if sku.copy_text != str(article):
                 logger.error(f"Ozon payload article differs from requested {article}")
                 return MarketplaceFetchFailure(
@@ -425,32 +454,36 @@ class OzonClient(BaseMarketplaceClient):
                     detail="article mismatch",
                 )
 
+            tracked: int | None = None
             if price_raw is not None:
                 price = OzonPriceState.model_validate_json(price_raw)
+                _require_unique_state_fields(
+                    price_raw, "isAvailable", "price", "cardPrice"
+                )
                 if price.is_available:
-                    heading = OzonProductHeadingState.model_validate_json(heading_raw)
                     tracked = (
                         price.card_price
                         if price.card_price is not None
                         else price.price
                     )
-                    return MarketplaceProductData(name=heading.title, price=tracked)
 
-            if _has_stock_subscription(states, article):
+            if tracked is not None or _has_stock_subscription(states, article):
                 heading = OzonProductHeadingState.model_validate_json(heading_raw)
+                _require_unique_state_fields(heading_raw, "title")
+                if tracked is not None:
+                    return MarketplaceProductData(name=heading.title, price=tracked)
                 # The failure schema caps the name but does not require its minimum.
-                if len(heading.title) >= 2:
+                if len(heading.title) >= 2 and _widget_keys_are_unique(
+                    widget_pairs, _CART
+                ):
                     detail = "stock subscription confirmed"
                     result = MarketplaceFetchFailure(
                         reason=FetchFailureReason.out_of_stock,
                         detail=detail,
                         product_name=heading.title,
                     )
-                    if _has_unique_stock_widget_keys(body):
-                        logger.info(
-                            f"Ozon article {article}: {detail} ({result.reason})"
-                        )
-                        return result
+                    logger.info(f"Ozon article {article}: {detail} ({result.reason})")
+                    return result
 
             if price_raw is None:
                 detail = f"{_PRICE} missing"
@@ -462,9 +495,9 @@ class OzonClient(BaseMarketplaceClient):
                 reason=FetchFailureReason.bad_payload,
                 detail=detail,
             )
-        except ValidationError as e:
-            # Validation errors may contain the upstream input.
-            logger.error(f"Bad payload for Ozon article {article}: {type(e).__name__}")
+        except (ValueError, RecursionError) as e:
+            # Validation and decoder errors may contain the upstream input.
+            logger.error(f"Ozon article {article}: {type(e).__name__} (bad_payload)")
             return MarketplaceFetchFailure(
                 reason=FetchFailureReason.bad_payload,
                 detail=type(e).__name__,
