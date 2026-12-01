@@ -9,12 +9,18 @@ call carrying the pressing user's id (not the chat id).
 
 from __future__ import annotations
 
+from datetime import UTC
+from datetime import datetime
 from typing import cast
 from unittest.mock import MagicMock
+from unittest.mock import call
 
 import pytest
 
+import app.handlers.list_products as list_module
 from app.bot import texts
+from app.models.enums import Marketplace
+from app.models.enums import ProductFailure
 from app.services.price_service import RefreshGone
 from app.services.price_service import RefreshReport
 from app.services.price_service import RefreshThrottled
@@ -331,3 +337,117 @@ async def test_remove_product_asks_for_the_page_of_the_presser_not_the_chat(
 
     card_service.list_page_of.assert_awaited_once_with(_USER, 23)
     card_service.list_page.assert_awaited_once_with(_USER, 1)
+
+
+_DISCOUNT_NOTE = "Цена без учёта персональных скидок."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ozon_stamp", "neighbor_stamp", "header_time", "ozon_label"),
+    [
+        pytest.param(
+            datetime(2026, 10, 21, 21, 0, 1, tzinfo=UTC),
+            datetime(2026, 10, 21, 21, 25, tzinfo=UTC),
+            "00:25",
+            "Ozon: сбой доступа · было 620\u00a0₽ (на 00:00) · Термос",
+            id="younger-than-two-cycles",
+        ),
+        pytest.param(
+            datetime(2026, 10, 21, 21, 0, tzinfo=UTC),
+            datetime(2026, 10, 21, 21, 25, tzinfo=UTC),
+            "00:25",
+            "Ozon: сбой доступа · было 620\u00a0₽ (на 00:00) · Термос",
+            id="exactly-two-cycles",
+        ),
+        pytest.param(
+            datetime(2026, 10, 21, 20, 59, 59, tzinfo=UTC),
+            datetime(2026, 10, 21, 21, 25, tzinfo=UTC),
+            "00:25",
+            "Ozon: сбой доступа · 🕓 · было 620\u00a0₽ (на 21.10 23:59) · Термос",
+            id="older-on-previous-local-date",
+        ),
+        pytest.param(
+            datetime(2026, 10, 21, 20, 59, 59, tzinfo=UTC),
+            None,
+            None,
+            "Ozon: сбой доступа · 🕓 · было 620\u00a0₽ (на 21.10 23:59) · Термос",
+            id="neighbor-without-price-time",
+        ),
+        pytest.param(
+            None,
+            datetime(2026, 10, 21, 21, 25, tzinfo=UTC),
+            None,
+            "Ozon: сбой доступа · было 620\u00a0₽ · Термос",
+            id="blocked-product-without-price-time",
+        ),
+    ],
+)
+async def test_list_opens_with_ozon_own_price_time_independent_of_page_header(
+    card_dialog: _Dialog,
+    card_service: MagicMock,
+    refresher: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    ozon_stamp: datetime | None,
+    neighbor_stamp: datetime | None,
+    header_time: str | None,
+    ozon_label: str,
+) -> None:
+    clock = MagicMock(spec=datetime)
+    clock.now.return_value = datetime(2026, 10, 21, 21, 30, tzinfo=UTC)
+    monkeypatch.setattr(list_module, "datetime", clock)
+    ozon = product(7, ozon_stamp)
+    ozon.marketplace = Marketplace.ozon
+    ozon.last_failure = ProductFailure.blocked
+    ozon.last_checked_at = datetime(2026, 10, 21, 21, 28, tzinfo=UTC)
+    ozon.product_name = "Термос"
+    ozon.current_price = 62_000
+    neighbor = product(8, neighbor_stamp)
+    neighbor.product_name = "Куртка"
+    card_service.list_page.return_value = page_of([ozon, neighbor])
+
+    await card_dialog.press("menu:list")
+
+    assert card_service.mock_calls == [call.list_page(_USER, 1)]
+    refresher.reserve.assert_not_called()
+    refresher.refresh_list.assert_not_called()
+    assert card_dialog.sent == []
+    date_line = f"Цены на {header_time}\n" if header_time is not None else ""
+    assert [edit.text for edit in card_dialog.edits] == [
+        f"Вы следите за товарами: 2.\n{date_line}{_DISCOUNT_NOTE}"
+    ]
+    assert rows(card_dialog.edits[0]) == [
+        [(ozon_label, "pcard:7")],
+        [("1\u00a0755\u00a0₽ · Куртка", "pcard:8")],
+        [("🔄 Обновить цены", "lref:1")],
+        [("➕ Добавить товар", "menu:add"), ("Главное меню", "menu:start")],
+    ]
+    assert [(a.text, a.show_alert) for a in card_dialog.callback_answers] == [
+        (None, None)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_list_with_access_and_stock_statuses_but_no_visible_price_has_no_note(
+    card_dialog: _Dialog, card_service: MagicMock
+) -> None:
+    blocked = product(7)
+    blocked.marketplace = Marketplace.ozon
+    blocked.last_failure = ProductFailure.blocked
+    blocked.current_price = 0
+    blocked.product_name = "Термос"
+    stockout = product(8)
+    stockout.last_failure = ProductFailure.out_of_stock
+    stockout.product_name = "Куртка"
+    card_service.list_page.return_value = page_of([blocked, stockout])
+
+    await card_dialog.say("/list")
+
+    card_service.list_page.assert_awaited_once_with(_USER, 1)
+    assert [message.text for message in card_dialog.sent] == [
+        "Вы следите за товарами: 2."
+    ]
+    assert rows(card_dialog.sent[0])[:2] == [
+        [("Ozon: сбой доступа · Термос", "pcard:7")],
+        [("Нет в наличии · Куртка", "pcard:8")],
+    ]

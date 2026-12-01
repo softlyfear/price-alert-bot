@@ -95,34 +95,44 @@ def test_list_keyboard_cuts_a_long_name_to_forty_characters_with_ellipsis() -> N
 
 
 @pytest.mark.parametrize(
-    "failure",
+    ("marketplace", "failure"),
     [
-        ProductFailure.not_found,
-        ProductFailure.blocked,
-        ProductFailure.transport_error,
-        ProductFailure.bad_payload,
+        (Marketplace.wb, ProductFailure.not_found),
+        (Marketplace.wb, ProductFailure.blocked),
+        (Marketplace.wb, ProductFailure.transport_error),
+        (Marketplace.wb, ProductFailure.bad_payload),
+        (Marketplace.ozon, ProductFailure.not_found),
+        (Marketplace.ozon, ProductFailure.transport_error),
+        (Marketplace.ozon, ProductFailure.bad_payload),
+        (Marketplace.ozon, None),
     ],
 )
-def test_list_button_of_a_failed_product_shows_the_plain_last_price(
-    failure: ProductFailure,
+@pytest.mark.parametrize(
+    ("price", "label"), [(199_000, f"1{_NB}990{_NB}₽ · "), (0, "")]
+)
+def test_list_button_stays_neutral_without_ozon_access_failure_or_stock_status(
+    marketplace: Marketplace, failure: ProductFailure | None, price: int, label: str
 ) -> None:
-    """PAB-138: only out-of-stock is a status; the price is the last known one."""
-    product = _product(7, "Кроссовки", 199_000)
+    product = _product(7, "Кроссовки", price)
+    product.marketplace = marketplace
     product.last_failure = failure
 
     button = product_list_keyboard(_page([product])).inline_keyboard[0][0]
 
-    assert button.text == f"1{_NB}990{_NB}₽ · Кроссовки"
-    assert button.callback_data == "pcard:7"
+    assert (button.text, button.callback_data) == (f"{label}Кроссовки", "pcard:7")
 
 
-def test_list_button_of_an_out_of_stock_product_replaces_the_price_with_status() -> (
-    None
-):
+@pytest.mark.parametrize("marketplace", [Marketplace.ozon, Marketplace.wb])
+def test_list_button_of_an_out_of_stock_product_hides_even_a_stale_price(
+    marketplace: Marketplace,
+) -> None:
     product = _product(7, "Кроссовки", 199_000)
+    product.marketplace = marketplace
     product.last_failure = ProductFailure.out_of_stock
 
-    button = product_list_keyboard(_page([product])).inline_keyboard[0][0]
+    button = product_list_keyboard(_page([product]), stale_ids={7}).inline_keyboard[0][
+        0
+    ]
 
     assert (button.text, button.callback_data) == (
         "Нет в наличии · Кроссовки",
@@ -156,25 +166,23 @@ def test_list_button_of_a_product_that_is_not_stale_has_no_marker() -> None:
 
 
 @pytest.mark.parametrize(
-    "failure",
+    ("price", "expected"),
     [
-        ProductFailure.not_found,
-        ProductFailure.blocked,
-        ProductFailure.transport_error,
-        ProductFailure.bad_payload,
+        (199_000, f"Ozon: сбой доступа · было 1{_NB}990{_NB}₽ · Кроссовки"),
+        (0, "Ozon: сбой доступа · Кроссовки"),
+        (-1, "Ozon: сбой доступа · Кроссовки"),
     ],
 )
-def test_list_button_of_a_failed_product_without_a_price_shows_only_the_name(
-    failure: ProductFailure,
+def test_ozon_access_failure_button_with_no_stamp_shows_only_the_known_details(
+    price: int, expected: str
 ) -> None:
-    """PAB-138: an unobserved failure must not turn an unknown price into 0 ₽."""
-    product = _product(7, "Кроссовки", 0)
-    product.last_failure = failure
+    product = _product(7, "Кроссовки", price)
+    product.marketplace = Marketplace.ozon
+    product.last_failure = ProductFailure.blocked
 
     button = product_list_keyboard(_page([product])).inline_keyboard[0][0]
 
-    assert button.text == "Кроссовки"
-    assert "₽" not in button.text
+    assert (button.text, button.callback_data) == (expected, "pcard:7")
 
 
 def test_list_button_of_a_failed_product_without_a_price_has_no_amount() -> None:

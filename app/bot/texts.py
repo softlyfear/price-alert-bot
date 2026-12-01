@@ -607,6 +607,17 @@ STALE_PRICE_MARKER: Final[str] = "🕓"
 """List-button prefix of a price that missed two scheduler cycles (PAB-140)."""
 
 
+def ozon_blocked_button_text(
+    name: str, *, price: int | None, price_label: str | None, stale: bool
+) -> str:
+    status = "Ozon: сбой доступа"
+    if price is None:
+        return f"{status} · {name}"
+    marker = f"{STALE_PRICE_MARKER} · " if stale else ""
+    when = f" (на {price_label})" if price_label is not None else ""
+    return f"{status} · {marker}было {format_price(price)}{when} · {name}"
+
+
 def stale_price_short_text(
     fetched_at: datetime | None, now: datetime, interval_seconds: int
 ) -> str | None:

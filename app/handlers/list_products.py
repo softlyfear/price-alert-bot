@@ -48,6 +48,7 @@ from app.bot.keyboards import ProductRemoveCb
 from app.bot.keyboards import cancel_keyboard
 from app.bot.keyboards import duplicate_exit_keyboard
 from app.bot.keyboards import edit_cancel_keyboard
+from app.bot.keyboards import list_shows_ozon_access_failure
 from app.bot.keyboards import list_shows_price
 from app.bot.keyboards import main_menu_keyboard
 from app.bot.keyboards import nav_keyboard
@@ -114,7 +115,15 @@ async def _list_screen(
         if texts.stale_price_short_text(product.price_fetched_at, now, interval_seconds)
         is not None
     }
-    keyboard = product_list_keyboard(product_page, stale_ids=stale_ids)
+    price_labels = {
+        product.id: texts.price_time_label(stamp, now, display_timezone)
+        for product in priced_products
+        if list_shows_ozon_access_failure(product)
+        and (stamp := product.price_fetched_at) is not None
+    }
+    keyboard = product_list_keyboard(
+        product_page, stale_ids=stale_ids, price_labels=price_labels
+    )
     return (
         texts.list_text(
             product_page.total,

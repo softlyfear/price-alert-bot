@@ -78,6 +78,9 @@ _SAMPLE_FUNCTIONS: dict[str, Callable[[], str]] = {
         for failure in ProductFailure
         if (short := texts.availability_short_text(failure)) is not None
     ),
+    "ozon_blocked_button_text": lambda: texts.ozon_blocked_button_text(
+        "Термос", price=62_000, price_label="11:15", stale=True
+    ),
     "stale_price_short_text": lambda: "\n".join(
         marker
         for fetched_at in (

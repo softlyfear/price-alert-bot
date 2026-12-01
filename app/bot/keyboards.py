@@ -8,6 +8,7 @@ payload. The /list keyboards carry a single database id in a typed
 
 from collections import Counter
 from collections.abc import Collection
+from collections.abc import Mapping
 from collections.abc import Sequence
 from typing import Final
 
@@ -334,15 +335,27 @@ def list_shows_price(product: Product) -> bool:
     )
 
 
-def _product_button_text(product: Product, stale: bool = False) -> str:
-    """List button: stock status or (possibly stale) price, then the name.
+def list_shows_ozon_access_failure(product: Product) -> bool:
+    return (
+        product.marketplace is Marketplace.ozon
+        and product.last_failure is ProductFailure.blocked
+    )
 
-    ``stale`` is decided by the screen (PAB-140): the keyboard only renders.
-    """
+
+def _product_button_text(
+    product: Product, *, stale: bool, price_label: str | None
+) -> str:
     name = (
         f"{_short_name(product.product_name)}"
         f"{texts.size_suffix(product.wb_size_id, product.wb_size_name)}"
     )
+    if list_shows_ozon_access_failure(product):
+        return texts.ozon_blocked_button_text(
+            name,
+            price=product.current_price if list_shows_price(product) else None,
+            price_label=price_label,
+            stale=stale,
+        )
     if list_shows_price(product):
         marker = f"{texts.STALE_PRICE_MARKER} · " if stale else ""
         return f"{marker}{format_price(product.current_price)} · {name}"
@@ -351,17 +364,26 @@ def _product_button_text(product: Product, stale: bool = False) -> str:
 
 
 def product_list_keyboard(
-    page: ProductPage, *, stale_ids: Collection[int] = ()
+    page: ProductPage,
+    *,
+    stale_ids: Collection[int] = (),
+    price_labels: Mapping[int, str] | None = None,
 ) -> InlineKeyboardMarkup:
     """One button per product of the page, nav row (if paged), refresh, menu.
 
     ``stale_ids`` are the products whose visible price the screen found older
     than two scheduler cycles; only prices can carry the ``🕓`` prefix.
+    ``price_labels`` gives the per-product times for historical Ozon prices.
     """
+    price_labels = price_labels or {}
     rows = [
         [
             InlineKeyboardButton(
-                text=_product_button_text(product, product.id in stale_ids),
+                text=_product_button_text(
+                    product,
+                    stale=product.id in stale_ids,
+                    price_label=price_labels.get(product.id),
+                ),
                 callback_data=ProductCardCb(product_id=product.id).pack(),
             )
         ]
