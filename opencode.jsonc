@@ -39,6 +39,21 @@
       "context7": {
         "type": "remote",
         "url": "https://mcp.context7.com/mcp"
+      },
+      "chrome-devtools": {
+        "type": "local",
+        // Provision explicitly with `npx --yes chrome-devtools-mcp@1.14.0 --help`
+        // before opting in. Browser tooling is not a bot runtime dependency.
+        "disabled": true,
+        "command": [
+          "npx", "--offline", "--no", "--", "chrome-devtools-mcp@1.14.0",
+          "--headless", "--isolated", "--redact-network-headers",
+          "--no-usage-statistics", "--no-performance-crux",
+        ],
+        "environment": {
+          "CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY": "1",
+          "CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS": "1"
+        }
       }
     }
   },
