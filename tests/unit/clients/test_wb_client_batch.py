@@ -31,6 +31,7 @@ from app.schemas.marketplace import FetchFailureReason
 from app.schemas.marketplace import MarketplaceFetchFailure
 from app.schemas.marketplace import MarketplaceFetchResult
 from app.schemas.marketplace import MarketplaceProductData
+from app.schemas.marketplace import WbSizeData
 from app.services.wb_access import WbAccessStage
 from app.services.wb_access import WbAccessUnavailable
 from app.services.wb_client import WbClient
@@ -260,10 +261,51 @@ async def test_batch_of_the_real_fixture_product_gives_the_known_price() -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("price", [1, 2_147_483_647], ids=["minimum", "maximum"])
+async def test_batch_returns_only_price_at_a_money_boundary_unchanged(
+    price: int,
+) -> None:
+    body = _payload(_product(7, price=price))
+    results = await _fetch(_recording(httpx.Response(200, content=body), []), [7])
+
+    assert results == {
+        7: MarketplaceProductData(name="Товар", price=price, wb_sizes={})
+    }
+
+
+@pytest.mark.asyncio
+async def test_batch_minimum_is_not_first_and_each_size_retains_its_price() -> None:
+    product = _template()
+    sizes = product["sizes"][1:4]
+    sizes[0]["price"]["product"] = 30000
+    sizes[1]["price"]["product"] = 10000
+    sizes[2]["price"]["product"] = 20000
+    product["sizes"] = sizes
+    body = _payload(product)
+    results = await _fetch(
+        _recording(httpx.Response(200, content=body), []), [860043555]
+    )
+
+    assert results == {
+        860043555: MarketplaceProductData(
+            name="Кроссовки женские на высокой подошве",
+            price=10000,
+            wb_sizes={
+                1294600122: WbSizeData(name="37", price=30000),
+                1294600123: WbSizeData(name="38", price=10000),
+                1294600124: WbSizeData(name="39", price=20000),
+            },
+        )
+    }
+
+
+@pytest.mark.asyncio
 async def test_product_without_any_priced_size_is_out_of_stock() -> None:
     """AC2(г). Mutation: ``out_of_stock`` -> ``bad_payload``, or the unpriced
     product dropping the priced neighbour."""
-    body = _payload(_product(1, price=None), _product(2, price=9900))
+    unpriced = _product(1, price=None)
+    unpriced["sizes"].append({"price": None})
+    body = _payload(unpriced, _product(2, price=9900))
     results = await _fetch(_recording(httpx.Response(200, content=body), []), [1, 2])
 
     assert results == {
@@ -396,6 +438,69 @@ async def test_single_lookup_still_rejects_neighbor_with_string_option_id(
     assert len(seen) == 1
     assert _raw_nm(seen[0]) == "860043555"
     assert result == _failure(FetchFailureReason.bad_payload, "ValidationError")
+
+
+@pytest.fixture
+def mixed_invalid_price_body() -> bytes:
+    good = _template()
+    malformed = copy.deepcopy(good)
+    malformed["id"] = 7
+    size = malformed["sizes"][2]
+    del size["optionId"]
+    size["price"]["product"] = 2_147_483_648
+    return _payload(good, malformed)
+
+
+@pytest.mark.asyncio
+async def test_batch_bad_price_does_not_change_healthy_or_absent_article(
+    mixed_invalid_price_body: bytes,
+) -> None:
+    seen: list[httpx.Request] = []
+    response = httpx.Response(200, content=mixed_invalid_price_body)
+    results = await _fetch(_recording(response, seen), [860043555, 7, 8])
+
+    assert [_raw_nm(request) for request in seen] == ["860043555;7;8"]
+    assert results == {
+        860043555: MarketplaceProductData(
+            name="Кроссовки женские на высокой подошве",
+            price=142900,
+            wb_sizes=_FIXTURE_SIZES,
+        ),
+        7: _failure(FetchFailureReason.bad_payload, "ValidationError"),
+        8: _failure(FetchFailureReason.not_found, "absent from batch response"),
+    }
+
+
+@pytest.mark.asyncio
+async def test_single_lookup_rejects_bad_price_in_neighbor_card(
+    mixed_invalid_price_body: bytes,
+) -> None:
+    seen: list[httpx.Request] = []
+    response = httpx.Response(200, content=mixed_invalid_price_body)
+    async with _client_with(_recording(response, seen)) as client:
+        result = await WbClient(client, StubWbAccess()).get_product_data(860043555)
+
+    assert [_raw_nm(request) for request in seen] == ["860043555"]
+    assert result == _failure(FetchFailureReason.bad_payload, "ValidationError")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_price", [0, -1], ids=["zero", "negative"])
+async def test_batch_rejects_nonpositive_price_without_option_id(
+    invalid_price: int,
+) -> None:
+    product = _template()
+    size = product["sizes"][2]
+    del size["optionId"]
+    size["price"]["product"] = invalid_price
+    body = _payload(product)
+    results = await _fetch(
+        _recording(httpx.Response(200, content=body), []), [860043555]
+    )
+
+    assert results == {
+        860043555: _failure(FetchFailureReason.bad_payload, "ValidationError")
+    }
 
 
 @pytest.mark.asyncio

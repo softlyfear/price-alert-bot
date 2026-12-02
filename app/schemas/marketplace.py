@@ -13,10 +13,10 @@ from pydantic import field_validator
 
 # Upper bound on `price` (kopecks): the `current_price`/`previous_price`
 # (`products`) and `target_price` (`alerts`) columns are `sa.Integer()` (int4,
-# migration `c55fadc558a3`), whose maximum value is 2_147_483_647. A price
-# above this limit must fail validation here - the single point of truth for
-# "a valid price" - rather than reach the database and fail on the driver.
-_MAX_PRICE_KOPECKS = 2_147_483_647
+# migration `c55fadc558a3`). Reject prices above the int4 limit before storage.
+PriceKopecks = Annotated[int, Field(gt=0, le=2_147_483_647)]
+StrictPriceKopecks = Annotated[PriceKopecks, Field(strict=True)]
+
 _MAX_WB_SIZE_ID = 9_223_372_036_854_775_807
 
 type WbSizeId = Annotated[int, Field(strict=True, gt=0, le=_MAX_WB_SIZE_ID)]
@@ -26,14 +26,14 @@ class WbSizeData(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: Annotated[str | None, Field(max_length=150)] = None
-    price: Annotated[int | None, Field(strict=True, gt=0, le=_MAX_PRICE_KOPECKS)] = None
+    price: StrictPriceKopecks | None = None
 
 
 class MarketplaceProductData(BaseModel):
     """Base marketplace validation schema. `price` is in kopecks."""
 
     name: Annotated[str, Field(min_length=2, max_length=150)]
-    price: Annotated[int, Field(gt=0, le=_MAX_PRICE_KOPECKS)]
+    price: PriceKopecks
     fetched_at: AwareDatetime | None = None
     wb_sizes: Annotated[dict[WbSizeId, WbSizeData] | None, Field(max_length=10_000)] = (
         None

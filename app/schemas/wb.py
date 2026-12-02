@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
 
+from app.schemas.marketplace import StrictPriceKopecks
 from app.schemas.marketplace import WbSizeId
 
 
@@ -18,7 +19,7 @@ class WbPrice(BaseModel):
 
     model_config = ConfigDict(extra="ignore", frozen=True)
 
-    product: Annotated[int, Field(strict=True)]
+    product: StrictPriceKopecks
 
 
 class WbSize(BaseModel):

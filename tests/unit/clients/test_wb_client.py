@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -188,29 +189,50 @@ async def test_fixture_bytes_unchanged_after_use(fixture_bytes: bytes) -> None:
 
 
 @pytest.mark.asyncio
-async def test_minimum_price_rule_picks_the_lowest_price_not_the_first() -> None:
-    """AC17'(b): a synthetic product with three priced sizes whose minimum
-    is neither first nor last in list order. A mutation picking "the first
-    priced size" would return `30000`, not the minimum `10000`."""
-    payload = {
-        "products": [
-            {
-                "id": _ARTICLE,
-                "name": "Кроссовки",
-                "sizes": [
-                    {"price": {"product": 30000}},
-                    {"price": {"product": 10000}},
-                    {"price": {"product": 20000}},
-                ],
-            }
-        ]
-    }
+async def test_minimum_is_not_first_and_each_size_retains_its_price(
+    fixture_bytes: bytes,
+) -> None:
+    payload = json.loads(fixture_bytes)
+    sizes = payload["products"][0]["sizes"][1:4]
+    sizes[0]["price"]["product"] = 30000
+    sizes[1]["price"]["product"] = 10000
+    sizes[2]["price"]["product"] = 20000
+    payload["products"][0]["sizes"] = sizes
     client = _client_with(_json_response(200, payload))
     async with client:
         wb_client = WbClient(client, StubWbAccess())
         result = await wb_client.get_product_data(_ARTICLE)
 
-    assert result == MarketplaceProductData(name="Кроссовки", price=10000, wb_sizes={})
+    assert result == MarketplaceProductData(
+        name=_PRODUCT_NAME,
+        price=10000,
+        wb_sizes={
+            1294600122: WbSizeData(name="37", price=30000),
+            1294600123: WbSizeData(name="38", price=10000),
+            1294600124: WbSizeData(name="39", price=20000),
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("price", [1, 2_147_483_647], ids=["minimum", "maximum"])
+async def test_only_price_at_a_money_boundary_is_returned_unchanged(
+    fixture_bytes: bytes, price: int
+) -> None:
+    payload = json.loads(fixture_bytes)
+    product = payload["products"][0]
+    size = product["sizes"][1]
+    size["price"]["product"] = price
+    product["sizes"] = [size]
+
+    async with _client_with(_json_response(200, payload)) as client:
+        result = await WbClient(client, StubWbAccess()).get_product_data(_ARTICLE)
+
+    assert result == MarketplaceProductData(
+        name=_PRODUCT_NAME,
+        price=price,
+        wb_sizes={1294600122: WbSizeData(name="37", price=price)},
+    )
 
 
 @pytest.mark.asyncio
@@ -366,9 +388,7 @@ async def test_bad_payload_when_price_product_is_a_string() -> None:
 
 @pytest.mark.asyncio
 async def test_bad_payload_when_price_product_is_zero() -> None:
-    """AC13', cell 'price.product = 0': `WbPrice` accepts `0` (no sign
-    check - `PROJECT.md` section 2.8), but `MarketplaceProductData` rejects
-    it (`gt=0`, one point of truth for the positivity boundary)."""
+    """Zero is rejected by the upstream price schema, not treated as absent."""
     payload = {
         "products": [
             {"id": _ARTICLE, "name": "Товар", "sizes": [{"price": {"product": 0}}]}
@@ -385,30 +405,19 @@ async def test_bad_payload_when_price_product_is_zero() -> None:
 
 
 @pytest.mark.asyncio
-async def test_bad_payload_when_one_size_price_is_negative_among_normal() -> None:
-    """AC13', cell 'price.product < 0 среди нормальных': one size has a
-    negative price (`-1`) alongside two ordinarily-priced sizes. The
-    minimum is computed across raw `int`s *before* `MarketplaceProductData`
-    is built, so `-1` becomes the selected minimum and the whole product -
-    not just that one size - is reported `bad_payload`, not a partial
-    success with the other two prices (AC13', oговорка PAB-061 приёмки)."""
-    payload = {
-        "products": [
-            {
-                "id": _ARTICLE,
-                "name": "Товар",
-                "sizes": [
-                    {"price": {"product": 100}},
-                    {"price": {"product": -1}},
-                    {"price": {"product": 200}},
-                ],
-            }
-        ]
-    }
-    client = _client_with(_json_response(200, payload))
-    async with client:
-        wb_client = WbClient(client, StubWbAccess())
-        result = await wb_client.get_product_data(_ARTICLE)
+@pytest.mark.parametrize(
+    "invalid_price", [0, -1, 2_147_483_648], ids=["zero", "negative", "above_maximum"]
+)
+async def test_bad_payload_when_one_price_without_option_id_is_invalid(
+    fixture_bytes: bytes, invalid_price: int
+) -> None:
+    payload = json.loads(fixture_bytes)
+    size = payload["products"][0]["sizes"][2]
+    del size["optionId"]
+    size["price"]["product"] = invalid_price
+
+    async with _client_with(_json_response(200, payload)) as client:
+        result = await WbClient(client, StubWbAccess()).get_product_data(_ARTICLE)
 
     assert result == MarketplaceFetchFailure(
         reason=FetchFailureReason.bad_payload, detail="ValidationError"
@@ -467,7 +476,11 @@ async def test_out_of_stock_when_no_size_has_a_price() -> None:
     the log call to `.error(...)` fails the level assertion independently."""
     payload = {
         "products": [
-            {"id": _ARTICLE, "name": "Товар", "sizes": [{"name": "36"}, {"name": "37"}]}
+            {
+                "id": _ARTICLE,
+                "name": "Товар",
+                "sizes": [{"name": "36"}, {"name": "37", "price": None}],
+            }
         ]
     }
     client = _client_with(_json_response(200, payload))

@@ -166,32 +166,78 @@ def test_schema_tolerates_unknown_fields(raw_fixture: dict[str, Any]) -> None:
     assert result.products[0].id == 860043555
 
 
-def test_price_product_rejects_string() -> None:
-    """Strict `int` rejects a numeric string on `WbPrice.product` in Python
-    mode (AC4)."""
-    with pytest.raises(ValidationError):
-        WbPrice.model_validate({"product": "142900"})
+@pytest.fixture(params=[False, True], ids=["python", "json"])
+def json_mode(request: pytest.FixtureRequest) -> bool:
+    return bool(request.param)
 
 
-def test_price_product_rejects_float() -> None:
-    """Strict `int` rejects a float on `WbPrice.product` (AC4)."""
-    with pytest.raises(ValidationError):
-        WbPrice.model_validate({"product": 1429.0})
+def _validate_size(payload: dict[str, Any], *, json_mode: bool) -> WbSize:
+    if json_mode:
+        return WbSize.model_validate_json(json.dumps(payload))
+    return WbSize.model_validate(payload)
+
+
+@pytest.mark.parametrize("price", [1, 2_147_483_647], ids=["minimum", "maximum"])
+def test_price_product_accepts_inclusive_money_boundaries(
+    raw_fixture: dict[str, Any], json_mode: bool, price: int
+) -> None:
+    payload = copy.deepcopy(raw_fixture["products"][0]["sizes"][1])
+    payload["price"]["product"] = price
+
+    size = _validate_size(payload, json_mode=json_mode)
+
+    assert size.price is not None
+    assert size.price.product == price
+
+
+@pytest.mark.parametrize(
+    ("price", "error_type"),
+    [
+        pytest.param({"product": 0}, "greater_than", id="zero"),
+        pytest.param({"product": -1}, "greater_than", id="negative"),
+        pytest.param({"product": 2_147_483_648}, "less_than_equal", id="above_maximum"),
+        pytest.param({"product": "142900"}, "int_type", id="numeric_string"),
+        pytest.param({"product": 1429.0}, "int_type", id="integral_float"),
+        pytest.param({"product": 1429.5}, "int_type", id="fraction"),
+        pytest.param({"product": True}, "int_type", id="bool"),
+        pytest.param({"product": None}, "int_type", id="null_product"),
+        pytest.param({}, "missing", id="missing_product"),
+    ],
+)
+def test_price_object_rejects_invalid_or_missing_product(
+    raw_fixture: dict[str, Any],
+    json_mode: bool,
+    price: dict[str, object],
+    error_type: str,
+) -> None:
+    payload = copy.deepcopy(raw_fixture["products"][0]["sizes"][1])
+    payload["price"] = price
+
+    with pytest.raises(ValidationError) as exc_info:
+        _validate_size(payload, json_mode=json_mode)
+
+    assert [(e["loc"], e["type"]) for e in exc_info.value.errors()] == [
+        (("price", "product"), error_type)
+    ]
+
+
+@pytest.mark.parametrize("explicit_null", [False, True], ids=["missing", "null"])
+def test_size_without_a_price_is_valid(
+    raw_fixture: dict[str, Any], json_mode: bool, explicit_null: bool
+) -> None:
+    payload = copy.deepcopy(raw_fixture["products"][0]["sizes"][0])
+    if explicit_null:
+        payload["price"] = None
+
+    size = _validate_size(payload, json_mode=json_mode)
+
+    assert size.price is None
 
 
 def test_product_id_rejects_string() -> None:
     """Strict `int` rejects a numeric string on `WbProduct.id` (AC4)."""
     with pytest.raises(ValidationError):
         WbProduct.model_validate({"id": "860043555", "name": "x", "sizes": []})
-
-
-def test_price_product_rejects_string_in_json_mode() -> None:
-    """Strictness is enforced separately in JSON mode - `model_validate_json`
-    is the entry point `WbClient` (PAB-014) actually uses to parse the raw
-    response body (pydantic docs, "Strict Mode" and "JSON Parsing"; Team
-    Lead's Hint 3, попытка 2)."""
-    with pytest.raises(ValidationError):
-        WbPrice.model_validate_json('{"product": "142900"}')
 
 
 def test_schema_parses_fixture_bytes_via_json_mode(
