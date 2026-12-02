@@ -8,8 +8,12 @@ from `failure_log_level`.
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from collections.abc import Iterator
+from contextlib import asynccontextmanager
 from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import cast
 from unittest.mock import MagicMock
@@ -19,10 +23,13 @@ import pytest
 from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import app.services.ozon_client as ozon_module
 import app.services.tracking as tracking_module
 from app.domain.exceptions import MarketplaceNotSupportedError
 from app.domain.exceptions import ProductLimitExceededError
+from app.domain.links import OzonShortLink
 from app.domain.links import ProductRef
+from app.domain.links import parse_product_ref
 from app.models.enums import Marketplace
 from app.models.user import User
 from app.repositories.alert import AlertRepository
@@ -34,8 +41,11 @@ from app.schemas.marketplace import MarketplaceFetchResult
 from app.schemas.marketplace import MarketplaceProductData
 from app.services.base_client import BaseMarketplaceClient
 from app.services.client_factory import UnsupportedMarketplaceError
+from app.services.ozon_client import OzonClient
+from app.services.ozon_client import OzonSession
 from app.services.tracking import ShortLinkRefusal
 from app.services.tracking import TrackingService
+from tests.unit.ozon_stubs import StubOzonAccess
 
 if TYPE_CHECKING:
     from loguru import Message
@@ -280,3 +290,212 @@ async def test_preview_with_unsupported_marketplace_is_a_domain_error(
 
     with pytest.raises(MarketplaceNotSupportedError):
         await h.service.preview(1, Marketplace.ozon, 2622563074)
+
+
+_SEARCH_LOCATION = (
+    "https://www.ozon.ru/search/?deny_category_prediction=true&from_global=true"
+    "&miniapp=main&product_id=3593896354&short=Sample9&text=OfflineMarker"
+)
+_ENTRYPOINT_FIXTURE = (
+    Path(__file__).resolve().parents[2] / "fixtures/ozon/entrypoint_3593896354.json"
+)
+
+
+class _CurlReply:
+    def __init__(
+        self, status: int, *, location: str | None = None, body: bytes = b""
+    ) -> None:
+        self.status_code = status
+        self.headers = {} if location is None else {"Location": location}
+        self.quit_now = None
+        self.body = body
+
+    async def aiter_content(self) -> AsyncIterator[bytes]:
+        assert self.status_code == 200
+        yield self.body
+
+    async def aclose(self) -> None:
+        pass
+
+
+@dataclass(frozen=True)
+class _SentRequest:
+    method: str
+    url: str
+    params: object
+    cookies: object
+    access_get_calls: int
+
+
+_EXPAND_REQUEST = _SentRequest("GET", "https://ozon.ru/t/Sample9", None, None, 0)
+_PREVIEW_REQUEST = _SentRequest(
+    "GET",
+    "https://www.ozon.ru/api/entrypoint-api.bx/page/json/v2",
+    {"url": "/product/3593896354/"},
+    {"__Secure-access-token": "OZON-TOKEN-MARKER-1", "abt_data": "OZON-ABT-MARKER-1"},
+    1,
+)
+
+
+class _CurlTransport:
+    def __init__(self, replies: tuple[_CurlReply, ...], access: StubOzonAccess) -> None:
+        self.replies = replies
+        self.access = access
+        self.requests: list[_SentRequest] = []
+
+    async def request(self, method: str, url: str, **kwargs: object) -> _CurlReply:
+        assert kwargs.get("allow_redirects", False) is False
+        index = len(self.requests)
+        self.requests.append(
+            _SentRequest(
+                method,
+                url,
+                kwargs.get("params"),
+                kwargs.get("cookies"),
+                self.access.get_calls,
+            )
+        )
+        assert index < len(self.replies), f"Unexpected Ozon request: {method} {url}"
+        return self.replies[index]
+
+    async def close(self) -> None:
+        pass
+
+
+@asynccontextmanager
+async def _short_link_http(
+    monkeypatch: pytest.MonkeyPatch, *replies: _CurlReply
+) -> AsyncIterator[tuple[TrackingService, _CurlTransport]]:
+    access = StubOzonAccess()
+    transport = _CurlTransport(replies, access)
+
+    # Keep OzonSession real here so the method and parameters passed to curl
+    # are observed, including the absence of a request to the redirect target.
+    def curl_session(**kwargs: object) -> _CurlTransport:
+        assert kwargs.get("allow_redirects") is False
+        return transport
+
+    monkeypatch.setattr(ozon_module, "AsyncSession", curl_session)
+    session = OzonSession()
+    client = OzonClient(session, access)
+
+    def factory(marketplace: Marketplace, _http: httpx.AsyncClient) -> OzonClient:
+        assert marketplace is Marketplace.ozon
+        return client
+
+    def forbid_wb(request: httpx.Request) -> httpx.Response:
+        pytest.fail(f"Unexpected shared HTTP request: {request.method} {request.url}")
+
+    users = MagicMock(spec=UserRepository)
+    users.get_by_tg_id.return_value = None
+    monkeypatch.setattr(tracking_module, "UserRepository", lambda _s: users)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(forbid_wb)) as http:
+        try:
+            yield (
+                TrackingService(
+                    cast(AsyncSession, MagicMock(spec=AsyncSession)), http, factory, 3
+                ),
+                transport,
+            )
+        finally:
+            await session.aclose()
+
+
+async def _preview_new_short_link(
+    service: TrackingService,
+) -> MarketplaceFetchResult | ShortLinkRefusal:
+    short = parse_product_ref("https://www.ozon.ru/t/Sample9/?from=share")
+    assert isinstance(short, OzonShortLink)
+    resolved = await service.resolve_short_link(short.code)
+    if not isinstance(resolved, ProductRef):
+        return resolved
+    return await service.preview(1, resolved.marketplace, resolved.article)
+
+
+@pytest.mark.asyncio
+async def test_search_redirect_previews_only_the_canonical_product(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _short_link_http(
+        monkeypatch,
+        _CurlReply(301, location=_SEARCH_LOCATION),
+        _CurlReply(200, body=_ENTRYPOINT_FIXTURE.read_bytes()),
+    ) as (service, transport):
+        result = await _preview_new_short_link(service)
+
+    assert result == MarketplaceProductData(
+        name="Лонгслив тельняшка длинный рукав 1 шт", price=47_100
+    )
+    assert transport.requests == [_EXPAND_REQUEST, _PREVIEW_REQUEST]
+    assert transport.access.get_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_search_redirect_rejects_a_valid_price_for_a_different_sku(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body = _ENTRYPOINT_FIXTURE.read_bytes().replace(
+        rb"\"copyText\":\"3593896354\"", rb"\"copyText\":\"3593896355\"", 1
+    )
+    async with _short_link_http(
+        monkeypatch,
+        _CurlReply(301, location=_SEARCH_LOCATION),
+        _CurlReply(200, body=body),
+    ) as (service, transport):
+        result = await _preview_new_short_link(service)
+
+    assert result == MarketplaceFetchFailure(
+        reason=FetchFailureReason.bad_payload, detail="article mismatch"
+    )
+    assert transport.requests == [_EXPAND_REQUEST, _PREVIEW_REQUEST]
+    assert transport.access.get_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_search_redirect_preview_429_is_blocked_without_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _short_link_http(
+        monkeypatch, _CurlReply(301, location=_SEARCH_LOCATION), _CurlReply(429)
+    ) as (service, transport):
+        result = await _preview_new_short_link(service)
+
+    assert result == MarketplaceFetchFailure(
+        reason=FetchFailureReason.blocked, detail="HTTP 429"
+    )
+    assert transport.requests == [_EXPAND_REQUEST, _PREVIEW_REQUEST]
+    assert transport.access.get_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_expansion_429_is_blocked_without_getting_access_or_previewing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _short_link_http(monkeypatch, _CurlReply(429)) as (service, transport):
+        result = await _preview_new_short_link(service)
+
+    assert result == MarketplaceFetchFailure(
+        reason=FetchFailureReason.blocked, detail="HTTP 429"
+    )
+    assert transport.requests == [_EXPAND_REQUEST]
+    assert transport.access.get_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_search_redirect_is_refused_without_preview_or_query_leak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _short_link_http(
+        monkeypatch, _CurlReply(301, location=f"{_SEARCH_LOCATION}&%70roduct_id=")
+    ) as (service, transport):
+        with _records() as records:
+            result = await _preview_new_short_link(service)
+
+    assert result is ShortLinkRefusal.not_a_product
+    assert transport.requests == [_EXPAND_REQUEST]
+    assert transport.access.get_calls == 0
+    assert len(records) == 1
+    assert records[0]["level"].name == "WARNING"
+    assert records[0]["extra"] == {"location_host": "www.ozon.ru"}
+    for marker in ("Sample9", "OfflineMarker", "product_id", "3593896354"):
+        assert marker not in records[0]["message"]

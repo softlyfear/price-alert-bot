@@ -5,10 +5,12 @@ recognised here as `OzonShortLink`; expanding it needs a redirect request and
 belongs to the service layer (PROJECT.md 2.15 R22).
 """
 
+import re
 from dataclasses import dataclass
 from typing import Final
 from typing import assert_never
 from urllib.parse import parse_qsl
+from urllib.parse import unquote_plus
 from urllib.parse import urlsplit
 
 from app.domain.exceptions import MultipleProductRefsError
@@ -22,6 +24,7 @@ _WB_HOSTS = frozenset({"wildberries.ru", "www.wildberries.ru", "wb.ru", "www.wb.
 _OZON_HOSTS = frozenset({"ozon.ru", "www.ozon.ru"})
 _TOKEN_EDGE_CHARS = "«»\"'()[]<>,.;:!?…"
 MAX_SHORT_CODE_LENGTH = 32
+_MALFORMED_PERCENT_ESCAPE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 
 BARE_ARTICLE_MARKETPLACES: Final[tuple[Marketplace, ...]] = (
     Marketplace.wb,
@@ -96,6 +99,31 @@ def _ozon_article(path: str) -> int:
     if not rest or "/" in rest:
         raise ProductRefParseError("unsupported Ozon path")
     return _article(rest.rpartition("-")[2])
+
+
+def _decode_query_component(component: str) -> str:
+    # unquote_plus leaves malformed percent escapes unchanged, even in strict mode.
+    if _MALFORMED_PERCENT_ESCAPE.search(component):
+        raise ProductRefParseError("malformed location query")
+    try:
+        return unquote_plus(component, errors="strict")
+    except UnicodeDecodeError:
+        raise ProductRefParseError("malformed location query") from None
+
+
+def _ozon_search_article(query: str) -> int:
+    candidates: list[str] = []
+    for field in query.split("&"):
+        key, _, value = field.partition("=")
+        if _decode_query_component(key) == "product_id":
+            candidates.append(value)
+    if len(candidates) != 1:
+        raise ProductRefParseError("expected exactly one Ozon product_id")
+
+    token = _decode_query_component(candidates[0])
+    if len(token) > 19:
+        raise ProductRefParseError("article is too long")
+    return _article(token)
 
 
 def _ozon_short_code(path: str) -> OzonShortLink:
@@ -173,8 +201,8 @@ def _parse_link(value: str) -> ProductRef | OzonShortLink:
 def parse_ozon_product_location(location: str) -> ProductRef:
     """Validate the `Location` of an expanded short link into an Ozon `ProductRef`.
 
-    Absolute `https` URL, exact Ozon host, no userinfo and no port, and a
-    product path; anything else is `ProductRefParseError` (R22 item 3).
+    Accept a product path or an exact search path with one product ID, under
+    the same strict HTTPS authority rules (R22 item 3).
     """
     if len(location) > MAX_INPUT_LENGTH:
         raise ProductRefParseError("location is too long")
@@ -195,6 +223,10 @@ def parse_ozon_product_location(location: str) -> ProductRef:
         or _has_empty_port(parts.netloc)
     ):
         raise ProductRefParseError("unsupported location host")
+    if parts.path == "/search/":
+        if "#" in location:
+            raise ProductRefParseError("search location contains a fragment")
+        return ProductRef(Marketplace.ozon, _ozon_search_article(parts.query))
     return ProductRef(Marketplace.ozon, _ozon_article(parts.path))
 
 

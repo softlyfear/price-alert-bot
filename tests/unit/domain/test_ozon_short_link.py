@@ -21,6 +21,11 @@ from app.models.enums import Marketplace
 
 _SHORT = OzonShortLink("7GeNMx2")
 _FULL = "https://www.ozon.ru/product/some-slug-2622563074/"
+_SEARCH = "https://www.ozon.ru/search/"
+_SEARCH_QUERY = (
+    "deny_category_prediction=true&from_global=true&miniapp=main"
+    "&product_id=2071789388&short=Sample9&text=sample"
+)
 
 
 @pytest.mark.parametrize("code", ["a", "7GeNMx2", "Z9", "0", "a" * 32])
@@ -127,6 +132,7 @@ def test_bare_digits_and_full_links_still_parse_as_before() -> None:
         "https://www.ozon.ru/product/some-slug-2622563074/?at=TOKEN&short=7GeNMx2",
         "https://ozon.ru/product/some-slug-2622563074/",
         "https://www.ozon.ru/product/2622563074/?from=share",
+        "https://www.ozon.ru/product/2622563074/?product_id=1&product_id=2#legacy",
     ],
 )
 def test_location_of_a_product_gives_an_ozon_ref(location: str) -> None:
@@ -171,3 +177,135 @@ def test_location_over_the_length_limit_is_refused_and_at_it_is_not() -> None:
     assert parse_ozon_product_location(at_limit).article == 2622563074
     with pytest.raises(ProductRefParseError):
         parse_ozon_product_location(at_limit + "a")
+
+
+@pytest.mark.parametrize("host", ["ozon.ru", "www.ozon.ru"])
+def test_search_location_with_share_parameters_gives_ozon_ref(host: str) -> None:
+    assert parse_ozon_product_location(
+        f"https://{host}/search/?{_SEARCH_QUERY}"
+    ) == ProductRef(Marketplace.ozon, 2_071_789_388)
+
+
+@pytest.mark.parametrize(
+    ("query", "article"),
+    [
+        ("product_id=1", 1),
+        ("product_id=9223372036854775807", 9_223_372_036_854_775_807),
+        ("%70roduct%5fid=%31%32", 12),
+        ("product_id=0000000000000000001", 1),
+        ("text=%ZZ;product_id=99&product_id=12&&flag&short=x=y", 12),
+        ("text=sample%26product_id%3D99&product_id=12", 12),
+    ],
+)
+def test_search_location_uses_one_decoded_candidate_only(
+    query: str, article: int
+) -> None:
+    assert parse_ozon_product_location(f"{_SEARCH}?{query}") == ProductRef(
+        Marketplace.ozon, article
+    )
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "",
+        "product_id",
+        "product_id=",
+        "product_id=0",
+        "product_id=9223372036854775808",
+        "product_id=00000000000000000001",
+        "product_id=12a",
+        "product_id=12=3",
+        "product_id=１２",
+        "product_id=%D9%A1",
+        "product_id=+1",
+        "product_id=1+",
+        "product_id=%2B1",
+        "product_id=-1",
+        "product_id=%201",
+        "product_id=1%00",
+        "product_id=%FF",
+        "product_id=%GG",
+        "product_id=1%",
+        "product_id=1&product_id=2",
+        "product_id=1&product_id=1",
+        "product_id=1&product_id=",
+        "product_id=&product_id=1",
+        "product_id=1&product_id",
+        "product_id=1&product_id=%GG",
+        "product_id=1&%70roduct%5fid=1",
+        "prefix_product_id=1",
+        "product_id_suffix=1",
+        "Product_id=1",
+        "text=product_id=1",
+        "text=a%26product_id%3D1",
+        "text=a;product_id=1",
+        "product_id=1;short=sample",
+        "product%255fid=1",
+        "product_id=%2531",
+        "product+_id=1",
+        "broken%ZZ=ignored&product_id=1",
+        "%FF=ignored&product_id=1",
+    ],
+)
+def test_search_location_refuses_missing_ambiguous_or_invalid_candidate(
+    query: str,
+) -> None:
+    with pytest.raises(ProductRefParseError):
+        parse_ozon_product_location(f"{_SEARCH}?{query}")
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "https://www.ozon.ru/search?product_id=1",
+        "https://www.ozon.ru/search/extra?product_id=1",
+        "https://www.ozon.ru/search//?product_id=1",
+        "https://www.ozon.ru/%73earch/?product_id=1",
+        "https://www.ozon.ru/search%2F?product_id=1",
+        "https://www.ozon.ru/a/../search/?product_id=1",
+        "https://www.ozon.ru/Search/?product_id=1",
+        f"{_SEARCH}#product_id=1",
+        f"{_SEARCH}?product_id=1#fragment",
+        f"{_SEARCH}?product_id=1#",
+        "http://www.ozon.ru/search/?product_id=1",
+        "//www.ozon.ru/search/?product_id=1",
+        "/search/?product_id=1",
+        "www.ozon.ru/search/?product_id=1",
+        "https://example.com/search/?product_id=1",
+        "https://www.ozon.ru.example.com/search/?product_id=1",
+        "https://www.ozon.ru./search/?product_id=1",
+        "https://user@www.ozon.ru/search/?product_id=1",
+        "https://www.ozon.ru:443/search/?product_id=1",
+        "https://www.ozon.ru:8443/search/?product_id=1",
+        "https://www.ozon.ru:/search/?product_id=1",
+        f" {_SEARCH}?product_id=1",
+        f"{_SEARCH}?product_id=1&text=two words",
+        f"{_SEARCH}?product_id=1&text=\t",
+        f"{_SEARCH}?product_id=1&text=\x07",
+    ],
+)
+def test_search_location_requires_exact_path_and_valid_absolute_location(
+    location: str,
+) -> None:
+    with pytest.raises(ProductRefParseError):
+        parse_ozon_product_location(location)
+
+
+def test_search_location_keeps_the_existing_length_limit() -> None:
+    prefix = f"{_SEARCH}?product_id=1&text="
+    at_limit = prefix.ljust(MAX_INPUT_LENGTH, "a")
+
+    assert parse_ozon_product_location(at_limit) == ProductRef(Marketplace.ozon, 1)
+    with pytest.raises(ProductRefParseError):
+        parse_ozon_product_location(at_limit + "a")
+
+
+def test_search_url_is_not_supported_as_direct_input() -> None:
+    with pytest.raises(ProductRefParseError):
+        parse_product_ref(f"{_SEARCH}?{_SEARCH_QUERY}")
+
+
+def test_search_url_is_not_extracted_as_a_product_from_text() -> None:
+    with pytest.raises(ProductRefParseError):
+        extract_product_ref(f"Название {_SEARCH}?{_SEARCH_QUERY}")
