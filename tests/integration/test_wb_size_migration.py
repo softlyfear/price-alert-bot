@@ -105,46 +105,28 @@ def test_upgrade_preserves_dependents_high_water_and_roundtrip(tmp_path: Path) -
 
 
 def test_downgrade_refuses_selected_rows_without_changes(tmp_path: Path) -> None:
-    """A refused downgrade preserves product data and alerts.
-
-    Since PAB-135 the chain has a revision after `5d2df2075e03`, and Alembic's
-    SQLite DDL is non-transactional: the newer revision is reverted first, then
-    the selected-size guard refuses. The check therefore compares the columns
-    that exist at `5d2df2075e03`; the derived `last_failure` column is gone,
-    which is exactly what its own downgrade means.
-    """
+    """Test the WB guard without first downgrading unrelated revisions."""
     path = tmp_path / "migration.sqlite"
+    wb_revision = "5d2df2075e03"
     _seed(path)
-    assert _migrate(path, "upgrade", "head").returncode == 0
+    upgraded = _migrate(path, "upgrade", wb_revision)
+    assert upgraded.returncode == 0, upgraded.stderr
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("UPDATE products SET wb_size_id=42,wb_size_name='42' WHERE id=1")
-        db.row_factory = sqlite3.Row
-        try:
-            before = {
-                key: value
-                for key, value in dict(
-                    db.execute("SELECT * FROM products").fetchone()
-                ).items()
-                if key != "last_failure"
-            }
-        finally:
-            db.row_factory = None
-        alerts = db.execute("SELECT * FROM alerts").fetchall()
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            (wb_revision,)
+        ]
+        products = db.execute("SELECT * FROM products ORDER BY id").fetchall()
+        alerts = db.execute("SELECT * FROM alerts ORDER BY id").fetchall()
     result = _migrate(path, "downgrade", _OLD)
     assert result.returncode != 0
     assert "Cannot downgrade while selected WB sizes exist" in result.stderr
     with closing(sqlite3.connect(path)) as db, db:
-        db.row_factory = sqlite3.Row
-        try:
-            after = dict(db.execute("SELECT * FROM products").fetchone())
-        finally:
-            db.row_factory = None
-        assert after == before
-        assert "last_failure" not in after
-        assert db.execute("SELECT * FROM alerts").fetchall() == alerts
-        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "5d2df2075e03",
-        )
+        assert db.execute("SELECT * FROM products ORDER BY id").fetchall() == products
+        assert db.execute("SELECT * FROM alerts ORDER BY id").fetchall() == alerts
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            (wb_revision,)
+        ]
 
 
 @pytest.mark.parametrize(

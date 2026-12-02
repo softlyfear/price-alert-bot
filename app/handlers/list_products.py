@@ -43,6 +43,8 @@ from app.bot.keyboards import ListPageCb
 from app.bot.keyboards import ListRefreshCb
 from app.bot.keyboards import NoticeCardCb
 from app.bot.keyboards import ProductCardCb
+from app.bot.keyboards import ProductClearStockCb
+from app.bot.keyboards import ProductMarkStockCb
 from app.bot.keyboards import ProductRefreshCb
 from app.bot.keyboards import ProductRemoveCb
 from app.bot.keyboards import cancel_keyboard
@@ -307,6 +309,32 @@ def create_router() -> Router:
             reply_markup=keyboard,
             alert_text=texts.LIST_STALE_BUTTON_ALERT_TEXT,
         )
+
+    @router.callback_query(ProductMarkStockCb.filter())
+    @router.callback_query(ProductClearStockCb.filter())
+    async def on_change_stock_mark(
+        callback: CallbackQuery,
+        callback_data: ProductMarkStockCb | ProductClearStockCb,
+        tracking: TrackingService,
+        display_timezone: ZoneInfo,
+    ) -> None:
+        # Reject e.g. padded IDs and fractional spellings accepted by int coercion.
+        if callback.message is None or callback.data != callback_data.pack():
+            await callback.answer(texts.LIST_STALE_BUTTON_ALERT_TEXT, show_alert=True)
+            return
+        user_id = callback.from_user.id
+        product_id = callback_data.product_id
+        if isinstance(callback_data, ProductClearStockCb):
+            card = await tracking.clear_product_out_of_stock(
+                user_id, product_id, marked_at=callback_data.marked_at
+            )
+        else:
+            card = await tracking.mark_product_out_of_stock(user_id, product_id)
+        if card is None:
+            await callback.answer(texts.LIST_GONE_ALERT_TEXT, show_alert=True)
+            return
+        text, keyboard = card_screen(card, display_timezone)
+        await edit_callback_message(callback, text, reply_markup=keyboard)
 
     @router.callback_query(AlertRemoveCb.filter())
     async def on_remove_alert(

@@ -337,6 +337,9 @@ LIST_PRODUCT_REMOVED_TEXT: Final[str] = (
 ADD_ALERT_BUTTON_TEXT: Final[str] = "➕ Добавить порог"
 
 STOP_TRACKING_BUTTON_TEXT: Final[str] = "Перестать следить"
+MARK_OUT_OF_STOCK_BUTTON_TEXT: Final[str] = "Отметить: нет в наличии"
+CLEAR_OUT_OF_STOCK_BUTTON_TEXT: Final[str] = "Снять отметку"
+MANUAL_OUT_OF_STOCK_TEXT: Final[str] = "Нет в наличии · отмечено вами"
 LIST_BACK_BUTTON_TEXT: Final[str] = "← К списку"
 LIST_PREV_BUTTON_TEXT: Final[str] = "◀"
 LIST_NEXT_BUTTON_TEXT: Final[str] = "▶"
@@ -655,12 +658,15 @@ def product_card_text(
     wb_size_id: int = 0,
     wb_size_name: str | None = None,
     last_failure: ProductFailure | None = None,
+    manually_out_of_stock: bool = False,
 ) -> str:
     """Product card with its thresholds and availability (plain text, no markup)."""
     when = f" (цена на {price_label})" if price_label is not None else ""
     if current_price > 0:
         price_word = (
-            "Последняя известная цена" if last_failure is not None else "Текущая цена"
+            "Последняя известная цена"
+            if manually_out_of_stock or last_failure is not None
+            else "Текущая цена"
         )
         price_line = f"{price_word}: {format_price(current_price)}{when}"
     else:
@@ -671,7 +677,11 @@ def product_card_text(
         url,
         price_line,
     ]
-    status = availability_status_text(last_failure)
+    status = (
+        MANUAL_OUT_OF_STOCK_TEXT
+        if manually_out_of_stock
+        else availability_status_text(last_failure)
+    )
     if status is not None:
         lines.append(status)
     if initial_line is not None:

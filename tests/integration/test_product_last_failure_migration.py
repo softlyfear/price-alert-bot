@@ -11,6 +11,7 @@ import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _PREVIOUS = "5d2df2075e03"
+_STATUS_REVISION = "b7f1c2a9d4e6"
 _REASONS = ("not_found", "blocked", "transport_error", "bad_payload", "out_of_stock")
 
 
@@ -38,6 +39,7 @@ def _migrate(
         env=env,
         capture_output=True,
         text=True,
+        timeout=60,
         check=False,
     )
 
@@ -78,8 +80,8 @@ def _product_row(db: sqlite3.Connection) -> dict[str, object]:
 def test_upgrade_keeps_rows_and_leaves_the_status_empty(tmp_path: Path) -> None:
     path = tmp_path / "migration.sqlite"
     product, alerts = _seed(path)
-    assert _migrate(path, "upgrade", "head").returncode == 0
-    assert _migrate(path, "upgrade", "head").returncode == 0
+    assert _migrate(path, "upgrade", _STATUS_REVISION).returncode == 0
+    assert _migrate(path, "upgrade", _STATUS_REVISION).returncode == 0
     with closing(sqlite3.connect(path)) as db, db:
         upgraded = _product_row(db)
         assert upgraded.pop("last_failure") is None
@@ -95,7 +97,7 @@ def test_upgrade_keeps_rows_and_leaves_the_status_empty(tmp_path: Path) -> None:
 def test_downgrade_drops_the_status_and_preserves_alerts(tmp_path: Path) -> None:
     path = tmp_path / "migration.sqlite"
     product, alerts = _seed(path)
-    assert _migrate(path, "upgrade", "head").returncode == 0
+    assert _migrate(path, "upgrade", _STATUS_REVISION).returncode == 0
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("UPDATE products SET last_failure='out_of_stock' WHERE id=1")
     assert _migrate(path, "downgrade", _PREVIOUS).returncode == 0
@@ -111,7 +113,7 @@ def test_downgrade_drops_the_status_and_preserves_alerts(tmp_path: Path) -> None
 def test_every_persisted_status_is_accepted(tmp_path: Path, reason: str) -> None:
     path = tmp_path / "migration.sqlite"
     _seed(path)
-    assert _migrate(path, "upgrade", "head").returncode == 0
+    assert _migrate(path, "upgrade", _STATUS_REVISION).returncode == 0
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("UPDATE products SET last_failure=? WHERE id=1", (reason,))
         assert db.execute("SELECT last_failure FROM products").fetchone() == (reason,)
@@ -123,7 +125,7 @@ def test_every_persisted_status_is_accepted(tmp_path: Path, reason: str) -> None
 def test_an_unknown_status_is_rejected(tmp_path: Path, value: object) -> None:
     path = tmp_path / "migration.sqlite"
     _seed(path)
-    assert _migrate(path, "upgrade", "head").returncode == 0
+    assert _migrate(path, "upgrade", _STATUS_REVISION).returncode == 0
     with (
         closing(sqlite3.connect(path)) as db,
         db,

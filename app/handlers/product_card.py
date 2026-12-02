@@ -51,5 +51,11 @@ def card_screen(
         wb_size_id=product.wb_size_id,
         wb_size_name=product.wb_size_name,
         last_failure=product.last_failure,
+        manually_out_of_stock=product.manual_out_of_stock_at is not None,
     )
-    return text, product_card_keyboard(product.id, card.alerts, card.list_page)
+    return text, product_card_keyboard(
+        product.id,
+        card.alerts,
+        card.list_page,
+        manual_out_of_stock_at=product.manual_out_of_stock_at,
+    )

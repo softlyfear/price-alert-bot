@@ -50,6 +50,7 @@ from tests.unit.handlers.add_dialog_support import _USER
 from tests.unit.handlers.add_dialog_support import _Dialog
 from tests.unit.handlers.card_dialog_support import CARD_PAGE1_NAV
 from tests.unit.handlers.card_dialog_support import CARD_TEXT
+from tests.unit.handlers.card_dialog_support import DB_FETCHED_AT
 from tests.unit.handlers.card_dialog_support import NB
 from tests.unit.handlers.card_dialog_support import PRODUCT_ID
 from tests.unit.handlers.card_dialog_support import card
@@ -68,6 +69,7 @@ _LIST_ROWS = [
 ]
 _CARD_ROWS = [
     [(f"✏️ 1{NB}500{NB}₽", "aedit:11:5"), ("🗑 Убрать", "adel:11:5")],
+    [("Отметить: нет в наличии", "pmark:5")],
     [("🔄 Обновить цену", "pref:5")],
     [("➕ Добавить порог", "aadd:5")],
     [("Перестать следить", "pdel:5")],
@@ -675,6 +677,7 @@ async def test_card_refresh_keeps_the_card_and_its_buttons_visible_while_waiting
         assert len(progress_rows) == len(_CARD_ROWS)
         assert [[label for label, _ in row] for row in progress_rows] == [
             [f"✏️ 1{NB}500{NB}₽", "🗑 Убрать"],
+            ["Отметить: нет в наличии"],
             ["Обновляю цену…"],
             ["➕ Добавить порог"],
             ["Перестать следить"],
@@ -775,6 +778,35 @@ async def test_card_refresh_failure_gives_one_reason_and_keeps_the_old_price(
 
     assert card_dialog.edits[1].text == (
         f"{sentence} Показана прежняя цена.\n\n{CARD_TEXT}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_marked_card_refresh_still_reports_actual_marketplace_failure(
+    card_dialog: _Dialog, refresher: MagicMock, card_service: MagicMock
+) -> None:
+    marked = card()
+    marked.product.marketplace = Marketplace.ozon
+    marked.product.last_failure = ProductFailure.blocked
+    marked.product.manual_out_of_stock_at = DB_FETCHED_AT
+    card_service.get_product_card.return_value = marked
+    refresher.refresh_product.return_value = RefreshReport(
+        1, 0, {RefreshFailure.blocked: 1}
+    )
+
+    await card_dialog.press(f"pref:{PRODUCT_ID}")
+
+    text = card_dialog.edits[1].text
+    assert text is not None
+    assert text.partition("\n\n")[0] == (
+        "Ozon заблокировал запрос: он защищается от автоматических обращений. "
+        "Показана прежняя цена."
+    )
+    assert "Нет в наличии · отмечено вами" in text.splitlines()
+    assert any(
+        label == "Снять отметку"
+        for row in rows(card_dialog.edits[1])
+        for label, _ in row
     )
 
 

@@ -15,6 +15,7 @@ from itertools import batched
 
 import httpx
 from loguru import logger
+from pydantic import Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -32,6 +33,10 @@ from app.services.base_client import BaseMarketplaceClient
 from app.services.failure_levels import failure_log_level
 from app.services.failure_levels import product_failure
 from app.services.notification import NotificationService
+
+
+class _ObservedPrice(MarketplaceProductData):
+    fetch_started_at: datetime = Field(exclude=True)
 
 
 def select_wb_size(
@@ -86,10 +91,18 @@ class PriceService:
         """
 
         client = self._client_factory(marketplace, self._http_client)
+        fetch_started_at = datetime.now(UTC)
         results = await client.get_products_data(articles)
         fetched_at = datetime.now(UTC)
         return {
-            article: result.model_copy(update={"fetched_at": fetched_at})
+            article: (
+                _ObservedPrice.model_validate(
+                    result.model_dump()
+                    | {"fetched_at": fetched_at, "fetch_started_at": fetch_started_at}
+                )
+                if isinstance(result, MarketplaceProductData)
+                else result.model_copy(update={"fetched_at": fetched_at})
+            )
             for article, result in results.items()
         }
 
@@ -160,6 +173,13 @@ class PriceService:
         product.last_checked_at = now_utc
         product.price_fetched_at = market_data.fetched_at or now_utc
         product.last_failure = None
+        marked_at = product.manual_out_of_stock_at
+        if (
+            marked_at is not None
+            and isinstance(market_data, _ObservedPrice)
+            and market_data.fetch_started_at > marked_at
+        ):
+            product.manual_out_of_stock_at = None
         if product.wb_size_id:
             assert market_data.wb_sizes is not None
             product.wb_size_name = market_data.wb_sizes[product.wb_size_id].name

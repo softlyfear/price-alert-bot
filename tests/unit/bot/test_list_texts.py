@@ -99,6 +99,27 @@ def test_product_card_text_without_thresholds_says_there_are_none() -> None:
     assert "Маркетплейс: Ozon" in text
 
 
+@pytest.mark.parametrize(
+    ("price", "expected_price"),
+    [(0, "Цена пока неизвестна."), (12_345, f"Последняя известная цена: 123,45{_NB}₽")],
+)
+def test_manually_marked_card_does_not_invent_zero_price_or_date(
+    price: int, expected_price: str
+) -> None:
+    shown = texts.product_card_text(
+        "Товар",
+        Marketplace.ozon,
+        "https://example.com/product/1",
+        price,
+        [],
+        manually_out_of_stock=True,
+    )
+    assert shown.splitlines()[3:5] == [
+        expected_price,
+        "Нет в наличии · отмечено вами",
+    ]
+
+
 def test_remove_alert_button_text_is_the_fixed_label_without_an_amount() -> None:
     assert texts.remove_alert_button_text() == "🗑 Убрать"
 

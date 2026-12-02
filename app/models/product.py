@@ -58,6 +58,7 @@ class Product(Base, TimestampMixin):
     )
     last_checked_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     price_fetched_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    manual_out_of_stock_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     last_failure: Mapped[ProductFailure | None] = mapped_column(
         Enum(ProductFailure, create_constraint=False, validate_strings=True)
     )

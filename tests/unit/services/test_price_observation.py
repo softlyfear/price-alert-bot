@@ -112,6 +112,76 @@ async def test_first_or_unstamped_success_retains_compatible_time(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("known_start", [False, True], ids=["unknown", "equal"])
+async def test_success_without_proof_of_a_later_start_keeps_the_mark(
+    monkeypatch: pytest.MonkeyPatch, known_start: bool
+) -> None:
+    product = _make_product(current_price=10_000)
+    product.manual_out_of_stock_at = _PREVIEW
+    product.price_fetched_at = _OLD
+    harness = _build_harness(
+        product=product,
+        market_data=MarketplaceProductData(name="Item", price=11_000),
+    )
+    direct = MarketplaceProductData(name="Item", price=11_000, fetched_at=_NOW)
+
+    async def client_reply(articles: list[int]) -> dict[int, MarketplaceProductData]:
+        assert articles == [123]
+        monkeypatch.setattr(price_service_module, "datetime", _FrozenClock(_NOW))
+        return {123: direct}
+
+    harness.client.get_products_data.side_effect = client_reply
+    if known_start:
+        monkeypatch.setattr(price_service_module, "datetime", _FrozenClock(_PREVIEW))
+        result = (await harness.service.fetch_prices(Marketplace.wb, [123]))[123]
+    else:
+        result = direct
+    applied_at = datetime(2026, 11, 14, 10, 3, tzinfo=UTC)
+    monkeypatch.setattr(price_service_module, "datetime", _FrozenClock(applied_at))
+
+    assert (
+        await harness.service.apply_result(
+            1, result, cast(AsyncSession, harness.session)
+        )
+        is None
+    )
+    assert product.manual_out_of_stock_at == _PREVIEW
+    assert (product.current_price, product.previous_price) == (11_000, 10_000)
+    assert (product.price_fetched_at, product.last_checked_at) == (_NOW, applied_at)
+    harness.session.flush.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_receipt", [_PREVIEW, _NOW], ids=["equal", "newer"])
+async def test_start_after_mark_cannot_clear_if_receipt_is_already_covered(
+    monkeypatch: pytest.MonkeyPatch, stored_receipt: datetime
+) -> None:
+    product = _make_product(current_price=10_000, previous_price=9_000)
+    product.manual_out_of_stock_at = _OLD
+    product.price_fetched_at = stored_receipt
+    product.last_checked_at = _NOW
+    product.last_failure = ProductFailure.out_of_stock
+    success = MarketplaceProductData(name="Item", price=8_000)
+    harness = _build_harness(product=product, market_data=success)
+    harness.client.get_products_data.return_value = {123: success}
+    monkeypatch.setattr(price_service_module, "datetime", _FrozenClock(_PREVIEW))
+    result = (await harness.service.fetch_prices(Marketplace.wb, [123]))[123]
+
+    assert (
+        await harness.service.apply_result(
+            1, result, cast(AsyncSession, harness.session)
+        )
+        is None
+    )
+    assert product.manual_out_of_stock_at == _OLD
+    assert (product.current_price, product.previous_price) == (10_000, 9_000)
+    assert (product.price_fetched_at, product.last_checked_at) == (stored_receipt, _NOW)
+    assert product.last_failure is ProductFailure.out_of_stock
+    harness.session.flush.assert_not_awaited()
+    harness.notification.send_alert.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_failure_does_not_block_success_observed_before_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

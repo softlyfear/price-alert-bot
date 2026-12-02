@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC
 from datetime import datetime
 from enum import StrEnum
 from urllib.parse import urlsplit
@@ -10,6 +11,7 @@ import httpx
 from loguru import logger
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.domain.exceptions import DuplicateAlertError
 from app.domain.exceptions import MarketplaceNotSupportedError
@@ -349,6 +351,38 @@ class TrackingService:
         product = await self._products.get_by_id_for_user(product_id, user.id)
         if product is None:
             return None
+        return await self._build_card(user.id, product)
+
+    async def mark_product_out_of_stock(
+        self, tg_user_id: int, product_id: int
+    ) -> ProductCard | None:
+        """Set a personal mark once and return the caller's current card."""
+        return await self._change_stock_mark(tg_user_id, product_id, marked_at=None)
+
+    async def clear_product_out_of_stock(
+        self, tg_user_id: int, product_id: int, *, marked_at: datetime
+    ) -> ProductCard | None:
+        """Clear only the mark identified by the card's exact UTC timestamp."""
+        return await self._change_stock_mark(
+            tg_user_id, product_id, marked_at=marked_at
+        )
+
+    async def _change_stock_mark(
+        self, tg_user_id: int, product_id: int, *, marked_at: datetime | None
+    ) -> ProductCard | None:
+        await self._products.begin_write()
+        user = await self._users.get_by_tg_id(tg_user_id)
+        if user is None:
+            return None
+        product = await self._products.get_by_id_for_user(product_id, user.id)
+        if product is None:
+            return None
+        if product.manual_out_of_stock_at == marked_at:
+            product.manual_out_of_stock_at = (
+                datetime.now(UTC) if marked_at is None else None
+            )
+            # Keep the existing audit timestamp instead of invoking its onupdate.
+            flag_modified(product, "updated_at")
         return await self._build_card(user.id, product)
 
     async def find_tracked_product(

@@ -443,6 +443,7 @@ async def test_open_card_edits_the_list_in_place_with_all_card_parts(
     assert _rows(request) == [
         [(f"✏️ 1{_NB}000{_NB}₽", "aedit:11:5"), ("🗑 Убрать", "adel:11:5")],
         [(f"✏️ 2{_NB}000{_NB}₽", "aedit:12:5"), ("🗑 Убрать", "adel:12:5")],
+        [("Отметить: нет в наличии", "pmark:5")],
         [("🔄 Обновить цену", "pref:5")],
         [(texts.ADD_ALERT_BUTTON_TEXT, "aadd:5")],
         [(texts.STOP_TRACKING_BUTTON_TEXT, "pdel:5")],
@@ -528,6 +529,7 @@ _REMOVE_CASES = [
         _CARD_ONE_ALERT,
         [
             [(f"✏️ 1{_NB}500{_NB}₽", "aedit:11:5"), ("🗑 Убрать", "adel:11:5")],
+            [("Отметить: нет в наличии", "pmark:5")],
             [("🔄 Обновить цену", "pref:5")],
             [(texts.ADD_ALERT_BUTTON_TEXT, "aadd:5")],
             [(texts.STOP_TRACKING_BUTTON_TEXT, "pdel:5")],
@@ -550,6 +552,7 @@ _REMOVE_CASES = [
         _CARD_ONE_ALERT,
         [
             [(f"✏️ 1{_NB}500{_NB}₽", "aedit:11:5"), ("🗑 Убрать", "adel:11:5")],
+            [("Отметить: нет в наличии", "pmark:5")],
             [("🔄 Обновить цену", "pref:5")],
             [(texts.ADD_ALERT_BUTTON_TEXT, "aadd:5")],
             [(texts.STOP_TRACKING_BUTTON_TEXT, "pdel:5")],

@@ -191,6 +191,7 @@ async def test_press_edit_for_a_removed_alert_redraws_the_card_and_sets_no_state
     ]
     assert _rows(dialog.edits[0]) == [
         [(f"✏️ 2{_NB}500{_NB}₽", "aedit:12:5"), ("🗑 Убрать", "adel:12:5")],
+        [("Отметить: нет в наличии", "pmark:5")],
         [("🔄 Обновить цену", "pref:5")],
         [(texts.ADD_ALERT_BUTTON_TEXT, "aadd:5")],
         [(texts.STOP_TRACKING_BUTTON_TEXT, "pdel:5")],
@@ -282,6 +283,7 @@ async def test_changed_sends_one_new_message_with_the_outcome_and_the_redrawn_ca
     assert sent.parse_mode is None
     assert _rows(sent) == [
         [(f"✏️ 1{_NB}500{_NB}₽", "aedit:11:5"), ("🗑 Убрать", "adel:11:5")],
+        [("Отметить: нет в наличии", "pmark:5")],
         [("🔄 Обновить цену", "pref:5")],
         [(texts.ADD_ALERT_BUTTON_TEXT, "aadd:5")],
         [(texts.STOP_TRACKING_BUTTON_TEXT, "pdel:5")],

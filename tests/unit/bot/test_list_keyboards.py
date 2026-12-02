@@ -1,5 +1,8 @@
 """Tests for the /list keyboards and callback factories (PAB-070 AC8, AC10, AC11)."""
 
+from datetime import UTC
+from datetime import datetime
+
 import pytest
 from pydantic import ValidationError
 
@@ -12,6 +15,7 @@ from app.bot.keyboards import EditCancelCb
 from app.bot.keyboards import ListPageCb
 from app.bot.keyboards import ListRefreshCb
 from app.bot.keyboards import ProductCardCb
+from app.bot.keyboards import ProductClearStockCb
 from app.bot.keyboards import ProductRefreshCb
 from app.bot.keyboards import ProductRemoveCb
 from app.bot.keyboards import duplicate_exit_keyboard
@@ -36,6 +40,7 @@ _CARD_PAGE1_NAV_ROW = [("← К списку", "lpage:1"), ("Главное ме
 _NAV_ROW = [("➕ Добавить товар", "menu:add"), ("Главное меню", "menu:start")]
 _LIST_REFRESH_ROW = [("🔄 Обновить цены", "lref:1")]
 _CARD_REFRESH_ROW = [("🔄 Обновить цену", "pref:4")]
+_CARD_MARK_ROW = [("Отметить: нет в наличии", "pmark:4")]
 
 
 def _product(product_id: int, name: str = "Item", price: int = 199_000) -> Product:
@@ -227,9 +232,7 @@ def test_list_keyboard_without_products_is_only_the_navigation_row() -> None:
     assert [[(b.text, b.callback_data) for b in row] for row in rows] == [_NAV_ROW]
 
 
-def test_card_keyboard_has_one_row_per_alert_then_refresh_add_stop_tracking_nav() -> (
-    None
-):
+def test_card_keyboard_has_alerts_then_mark_refresh_add_stop_tracking_nav() -> None:
     rows = product_card_keyboard(
         4,
         [
@@ -242,6 +245,7 @@ def test_card_keyboard_has_one_row_per_alert_then_refresh_add_stop_tracking_nav(
     assert [[(b.text, b.callback_data) for b in row] for row in rows] == [
         [(f"✏️ 1{_NB}000{_NB}₽", "aedit:11:4"), ("🗑 Убрать", "adel:11:4")],
         [(f"✏️ 3{_NB}000{_NB}₽", "aedit:12:4"), ("🗑 Убрать", "adel:12:4")],
+        _CARD_MARK_ROW,
         _CARD_REFRESH_ROW,
         [(texts.ADD_ALERT_BUTTON_TEXT, "aadd:4")],
         [(texts.STOP_TRACKING_BUTTON_TEXT, "pdel:4")],
@@ -267,10 +271,11 @@ def test_card_keyboard_shows_arrows_only_on_buttons_with_a_same_amount_twin() ->
     ]
 
 
-def test_card_keyboard_without_alerts_has_refresh_add_stop_tracking_then_nav() -> None:
+def test_card_keyboard_without_alerts_starts_with_stock_mark() -> None:
     rows = product_card_keyboard(4, [], 1).inline_keyboard
 
     assert [[(b.text, b.callback_data) for b in row] for row in rows] == [
+        _CARD_MARK_ROW,
         _CARD_REFRESH_ROW,
         [(texts.ADD_ALERT_BUTTON_TEXT, "aadd:4")],
         [(texts.STOP_TRACKING_BUTTON_TEXT, "pdel:4")],
@@ -288,6 +293,27 @@ def test_card_keyboard_callbacks_fit_the_telegram_limit_at_the_largest_ids() -> 
     assert all(d is not None and len(d.encode()) <= 64 for d in data)
 
 
+@pytest.mark.parametrize(
+    ("marked_at", "encoded"),
+    [
+        (datetime(1, 1, 1, tzinfo=UTC), "0"),
+        (datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=UTC), "315537897599999999"),
+    ],
+)
+def test_undo_callback_roundtrips_exact_timestamp_at_payload_boundaries(
+    marked_at: datetime, encoded: str
+) -> None:
+    keyboard = product_card_keyboard(_MAX_ID, [], 1, manual_out_of_stock_at=marked_at)
+    (undo,) = keyboard.inline_keyboard[0]
+    assert undo.text == "Снять отметку"
+    assert undo.callback_data == f"punmark:2147483647:{encoded}"
+    assert len(undo.callback_data.encode("utf-8")) <= 64
+    parsed = ProductClearStockCb.unpack(undo.callback_data)
+    assert parsed.product_id == _MAX_ID
+    assert parsed.marked_at == marked_at
+    assert parsed.marked_at.tzinfo is UTC
+
+
 def test_card_keyboard_keeps_the_alert_order_edit_button_first_in_each_row() -> None:
     alerts = [
         _alert(21, AlertDirection.below, 100_000),
@@ -297,7 +323,7 @@ def test_card_keyboard_keeps_the_alert_order_edit_button_first_in_each_row() -> 
 
     data = [
         [b.callback_data for b in row]
-        for row in product_card_keyboard(4, alerts, 1).inline_keyboard[:-4]
+        for row in product_card_keyboard(4, alerts, 1).inline_keyboard[:-5]
     ]
 
     assert data == [
@@ -438,14 +464,14 @@ def test_add_and_edit_cancel_prefixes_are_list_prefixes_with_the_legacy_one() ->
 
 
 @pytest.mark.parametrize("count", [0, 1, 2, 5])
-def test_card_keyboard_has_k_plus_four_rows_and_two_buttons_per_alert_row(
+def test_card_keyboard_has_five_control_rows_and_two_buttons_per_alert_row(
     count: int,
 ) -> None:
     alerts = [_alert(40 + i, AlertDirection.below, 100_000 + i) for i in range(count)]
 
     rows = product_card_keyboard(4, alerts, 1).inline_keyboard
 
-    assert len(rows) == count + 4
+    assert len(rows) == count + 5
     for i, row in enumerate(rows[:count]):
         assert [b.callback_data for b in row] == [
             f"aedit:{40 + i}:4",
@@ -453,7 +479,7 @@ def test_card_keyboard_has_k_plus_four_rows_and_two_buttons_per_alert_row(
         ]
         assert row[0].text.startswith("✏️ ")
         assert row[1].text == "🗑 Убрать"
-    assert [len(row) for row in rows[count:]] == [1, 1, 1, 2]  # refresh, add, stop, nav
+    assert [len(row) for row in rows[count:]] == [1, 1, 1, 1, 2]
 
 
 def test_card_keyboard_arrow_stands_only_on_the_matching_amounts() -> None:

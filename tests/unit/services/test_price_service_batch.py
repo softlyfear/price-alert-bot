@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from unittest.mock import call
 
 import httpx
 import pytest
@@ -32,6 +33,7 @@ from app.schemas.marketplace import FetchFailureReason
 from app.schemas.marketplace import MarketplaceFetchFailure
 from app.schemas.marketplace import MarketplaceFetchResult
 from app.schemas.marketplace import MarketplaceProductData
+from app.schemas.marketplace import WbSizeData
 from app.services.base_client import BaseMarketplaceClient
 from app.services.client_factory import UnsupportedMarketplaceError
 from app.services.notification import NotificationService
@@ -403,14 +405,20 @@ def _service_with_factory(
 
 
 @pytest.mark.asyncio
-async def test_fetch_prices_stamps_all_copies_once_after_batch_return(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("marketplace", [Marketplace.wb, Marketplace.ozon])
+async def test_fetch_prices_stamps_copies_at_return_without_changing_payload(
+    monkeypatch: pytest.MonkeyPatch, marketplace: Marketplace
 ) -> None:
     http = _http()
     supplied_at = datetime(2020, 1, 1, tzinfo=UTC)
     completed_at = _NOW + timedelta(seconds=1)
+    offer = MarketplaceProductData(name="Пять", price=500, fetched_at=supplied_at)
+    if marketplace is Marketplace.wb:
+        offer.wb_sizes = {42: WbSizeData(name="42", price=700)}
+    else:
+        offer.is_ozon_card_price = True
     source: dict[int, MarketplaceFetchResult] = {
-        5: MarketplaceProductData(name="Пять", price=500, fetched_at=supplied_at),
+        5: offer,
         6: MarketplaceFetchFailure(
             reason=FetchFailureReason.out_of_stock,
             detail="no price",
@@ -425,6 +433,7 @@ async def test_fetch_prices_stamps_all_copies_once_after_batch_return(
     monkeypatch.setattr(price_service_module, "datetime", clock)
 
     async def receive(_articles: list[int]) -> dict[int, MarketplaceFetchResult]:
+        assert clock.now.call_args_list == [call(UTC)]
         clock.now.return_value = completed_at
         return source
 
@@ -433,21 +442,41 @@ async def test_fetch_prices_stamps_all_copies_once_after_batch_return(
     calls: list[tuple[Marketplace, httpx.AsyncClient]] = []
     service = _service_with_factory(calls, cast(BaseMarketplaceClient, client), http)
 
-    result = await service.fetch_prices(Marketplace.ozon, [5, 6, 7, 8])
+    result = await service.fetch_prices(marketplace, [5, 6, 7, 8])
 
-    assert result == {
-        5: MarketplaceProductData(name="Пять", price=500, fetched_at=completed_at),
-        6: MarketplaceFetchFailure(
-            reason=FetchFailureReason.out_of_stock,
-            detail="no price",
-            product_name="Шесть",
-            fetched_at=completed_at,
-        ),
-        7: MarketplaceProductData(name="Семь", price=700, fetched_at=completed_at),
-        8: MarketplaceFetchFailure(
-            reason=FetchFailureReason.bad_payload, fetched_at=completed_at
-        ),
+    assert {article: item.model_dump() for article, item in result.items()} == {
+        5: {
+            "name": "Пять",
+            "price": 500,
+            "fetched_at": completed_at,
+            "wb_sizes": {42: {"name": "42", "price": 700}}
+            if marketplace is Marketplace.wb
+            else None,
+            "is_ozon_card_price": marketplace is Marketplace.ozon,
+        },
+        6: {
+            "reason": FetchFailureReason.out_of_stock,
+            "detail": "no price",
+            "product_name": "Шесть",
+            "fetched_at": completed_at,
+        },
+        7: {
+            "name": "Семь",
+            "price": 700,
+            "fetched_at": completed_at,
+            "wb_sizes": None,
+            "is_ozon_card_price": False,
+        },
+        8: {
+            "reason": FetchFailureReason.bad_payload,
+            "detail": None,
+            "product_name": None,
+            "fetched_at": completed_at,
+        },
     }
+    for article in (6, 8):
+        assert type(result[article]) is MarketplaceFetchFailure
+        assert not hasattr(result[article], "fetch_started_at")
     assert all(result[article] is not original for article, original in source.items())
     assert {article: item.fetched_at for article, item in source.items()} == {
         5: supplied_at,
@@ -455,8 +484,8 @@ async def test_fetch_prices_stamps_all_copies_once_after_batch_return(
         7: None,
         8: None,
     }
-    clock.now.assert_called_once_with(UTC)
-    assert calls == [(Marketplace.ozon, http)]
+    assert clock.now.call_args_list == [call(UTC), call(UTC)]
+    assert calls == [(marketplace, http)]
     client.get_products_data.assert_awaited_once_with([5, 6, 7, 8])
     client.get_product_data.assert_not_called()
 

@@ -2,14 +2,16 @@
 
 The /add dialog's ``callback_data`` values are constants without
 identifiers: the dialog data lives in the FSM storage, never in the callback
-payload. The /list keyboards carry a single database id in a typed
-``CallbackData`` (a callback payload is user input: ids are range-checked).
+payload. The /list keyboards use typed ``CallbackData`` with bounded IDs.
 """
 
 from collections import Counter
 from collections.abc import Collection
 from collections.abc import Mapping
 from collections.abc import Sequence
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
 from typing import Final
 
 from aiogram.filters.callback_data import CallbackData
@@ -52,6 +54,12 @@ _MAX_ID: Final[int] = 2_147_483_647
 # Upper bound of a list page number in a callback payload (user input).
 _MAX_PAGE: Final[int] = 10_000
 _MAX_NAME_IN_BUTTON: Final[int] = 40
+# An exact UTC mark token, without float rounding or a ':' separator in the value.
+_MARK_EPOCH: Final[datetime] = datetime.min.replace(tzinfo=UTC)
+_MICROSECOND: Final[timedelta] = timedelta(microseconds=1)
+_MAX_MARK_US: Final[int] = (
+    datetime.max.replace(tzinfo=UTC) - _MARK_EPOCH
+) // _MICROSECOND
 CB_LIST_PREFIXES: Final[tuple[str, ...]] = (
     "pcard",
     "ncard",
@@ -60,6 +68,8 @@ CB_LIST_PREFIXES: Final[tuple[str, ...]] = (
     "aadd",
     "pdel",
     "pref",
+    "pmark",
+    "punmark",
     "ecancel",
     "lpage",
     "lref",
@@ -115,6 +125,19 @@ class ProductRefreshCb(CallbackData, prefix="pref"):
     """Refresh the price of one product from its card."""
 
     product_id: int = Field(ge=1, le=_MAX_ID)
+
+
+class ProductMarkStockCb(CallbackData, prefix="pmark"):
+    product_id: int = Field(ge=1, le=_MAX_ID)
+
+
+class ProductClearStockCb(CallbackData, prefix="punmark"):
+    product_id: int = Field(ge=1, le=_MAX_ID)
+    mark_us: int = Field(ge=0, le=_MAX_MARK_US)
+
+    @property
+    def marked_at(self) -> datetime:
+        return _MARK_EPOCH + timedelta(microseconds=self.mark_us)
 
 
 class ListPageCb(CallbackData, prefix="lpage"):
@@ -331,6 +354,7 @@ def _short_name(name: str) -> str:
 def list_shows_price(product: Product) -> bool:
     return (
         product.current_price > 0
+        and product.manual_out_of_stock_at is None
         and product.last_failure is not ProductFailure.out_of_stock
     )
 
@@ -349,6 +373,8 @@ def _product_button_text(
         f"{_short_name(product.product_name)}"
         f"{texts.size_suffix(product.wb_size_id, product.wb_size_name)}"
     )
+    if product.manual_out_of_stock_at is not None:
+        return f"{texts.MANUAL_OUT_OF_STOCK_TEXT} · {name}"
     if list_shows_ozon_access_failure(product):
         return texts.ozon_blocked_button_text(
             name,
@@ -442,9 +468,13 @@ def nav_keyboard() -> InlineKeyboardMarkup:
 
 
 def product_card_keyboard(
-    product_id: int, alerts: Sequence[Alert], list_page: int
+    product_id: int,
+    alerts: Sequence[Alert],
+    list_page: int,
+    *,
+    manual_out_of_stock_at: datetime | None = None,
 ) -> InlineKeyboardMarkup:
-    """Per-alert buttons, refresh, add, stop-tracking buttons, nav row."""
+    """Per-alert rows, personal stock mark, refresh, add, stop and navigation."""
     amount_counts = Counter(alert.target_price for alert in alerts)
     rows: list[list[InlineKeyboardButton]] = []
     for alert in alerts:
@@ -467,6 +497,20 @@ def product_card_keyboard(
                 ),
             ]
         )
+    if manual_out_of_stock_at is None:
+        stock_button = _button(
+            texts.MARK_OUT_OF_STOCK_BUTTON_TEXT,
+            ProductMarkStockCb(product_id=product_id).pack(),
+        )
+    else:
+        stock_button = _button(
+            texts.CLEAR_OUT_OF_STOCK_BUTTON_TEXT,
+            ProductClearStockCb(
+                product_id=product_id,
+                mark_us=(manual_out_of_stock_at - _MARK_EPOCH) // _MICROSECOND,
+            ).pack(),
+        )
+    rows.append([stock_button])
     rows.append(
         [
             _button(
