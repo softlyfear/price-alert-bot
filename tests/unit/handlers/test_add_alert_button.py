@@ -97,6 +97,32 @@ async def test_press_edits_the_card_into_the_price_prompt_with_the_price_from_th
 
 
 @pytest.mark.asyncio
+async def test_saved_ozon_price_is_shown_neutrally_without_fetching_or_writing(
+    card_dialog: _Dialog, card_service: MagicMock
+) -> None:
+    saved_card = card()
+    saved_card.product.marketplace = Marketplace.ozon
+    card_service.get_product_card.return_value = saved_card
+
+    await card_dialog.press(f"aadd:{PRODUCT_ID}")
+
+    card_service.get_product_card.assert_awaited_once_with(_USER, PRODUCT_ID)
+    assert card_dialog.sent == []
+    (edit,) = card_dialog.edits
+    assert edit.text is not None
+    assert edit.text.splitlines()[:4] == [
+        "Нашёл товар на Ozon:",
+        DB_NAME,
+        "Текущая цена: 1\u00a0755\u00a0₽",
+        "Цена без учёта персональных скидок.",
+    ]
+    assert await card_dialog.state() == AddProduct.waiting_target_price.state
+    assert await card_dialog.data() == {**_DRAFT_FROM_DB, "marketplace": "ozon"}
+    _assert_nothing_written_or_fetched(card_service)
+    card_service.preview_article.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_press_answers_the_callback_exactly_once(
     card_dialog: _Dialog, card_service: MagicMock
 ) -> None:

@@ -455,23 +455,29 @@ class OzonClient(BaseMarketplaceClient):
                 )
 
             tracked: int | None = None
+            is_ozon_card_price = False
             if price_raw is not None:
                 price = OzonPriceState.model_validate_json(price_raw)
                 _require_unique_state_fields(
                     price_raw, "isAvailable", "price", "cardPrice"
                 )
                 if price.is_available:
-                    tracked = (
-                        price.card_price
-                        if price.card_price is not None
-                        else price.price
+                    card_price = price.card_price
+                    tracked, is_ozon_card_price = (
+                        (card_price, True)
+                        if card_price is not None
+                        else (price.price, False)
                     )
 
             if tracked is not None or _has_stock_subscription(states, article):
                 heading = OzonProductHeadingState.model_validate_json(heading_raw)
                 _require_unique_state_fields(heading_raw, "title")
                 if tracked is not None:
-                    return MarketplaceProductData(name=heading.title, price=tracked)
+                    return MarketplaceProductData(
+                        name=heading.title,
+                        price=tracked,
+                        is_ozon_card_price=is_ozon_card_price,
+                    )
                 # The failure schema caps the name but does not require its minimum.
                 if len(heading.title) >= 2 and _widget_keys_are_unique(
                     widget_pairs, _CART

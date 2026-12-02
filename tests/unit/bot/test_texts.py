@@ -221,16 +221,21 @@ def test_product_card_names_the_marketplace_it_came_from(
 
 
 @pytest.mark.parametrize(
-    ("marketplace", "price_line"),
+    ("marketplace", "source", "price_line"),
     [
-        (Marketplace.wb, "Текущая цена: 1\u00a0990\u00a0₽"),
-        (Marketplace.ozon, "Текущая цена по карте Ozon: 1\u00a0990\u00a0₽"),
+        (Marketplace.wb, None, "Текущая цена: 1\u00a0990\u00a0₽"),
+        (Marketplace.wb, True, "Текущая цена: 1\u00a0990\u00a0₽"),
+        (Marketplace.ozon, None, "Текущая цена: 1\u00a0990\u00a0₽"),
+        (Marketplace.ozon, True, "Текущая цена по карте Ozon: 1\u00a0990\u00a0₽"),
+        (Marketplace.ozon, False, "Текущая цена без карты Ozon: 1\u00a0990\u00a0₽"),
     ],
 )
-def test_product_card_says_the_ozon_price_is_the_card_one(
-    marketplace: Marketplace, price_line: str
+def test_product_card_labels_only_confirmed_ozon_price_sources(
+    marketplace: Marketplace, source: bool | None, price_line: str
 ) -> None:
-    text = texts.product_found_text(marketplace, "Item", 199_000)
+    text = texts.product_found_text(
+        marketplace, "Item", 199_000, is_ozon_card_price=source
+    )
 
     assert text.split("\n")[2] == price_line
 

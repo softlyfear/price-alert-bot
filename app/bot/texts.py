@@ -457,13 +457,16 @@ def product_found_text(
     *,
     wb_size_id: int = 0,
     wb_size_name: str | None = None,
+    is_ozon_card_price: bool | None = None,
 ) -> str:
-    """Product card shown after a successful preview (plain text, no markup)."""
-    card = " по карте Ozon" if marketplace is Marketplace.ozon else ""
+    """Render a plain-text price prompt; None means the price source is unknown."""
+    price_suffix = ""
+    if marketplace is Marketplace.ozon and is_ozon_card_price is not None:
+        price_suffix = " по карте Ozon" if is_ozon_card_price else " без карты Ozon"
     return (
         f"Нашёл товар на {marketplace_title(marketplace)}:\n{name}"
         f"{size_suffix(wb_size_id, wb_size_name)}\n"
-        f"Текущая цена{card}: {format_price(current_price)}\n"
+        f"Текущая цена{price_suffix}: {format_price(current_price)}\n"
         f"{PRICE_DISCLAIMER_SHORT}.\n\n" + ADD_PROMPT_PRICE_TEXT
     )
 

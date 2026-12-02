@@ -38,6 +38,7 @@ class MarketplaceProductData(BaseModel):
     wb_sizes: Annotated[dict[WbSizeId, WbSizeData] | None, Field(max_length=10_000)] = (
         None
     )
+    is_ozon_card_price: Annotated[bool, Field(strict=True)] = False
 
     model_config = {
         "extra": "forbid",

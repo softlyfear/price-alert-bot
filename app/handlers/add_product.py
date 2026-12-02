@@ -582,6 +582,9 @@ async def _check_and_deliver(
             result.price,
             wb_size_id=size_id,
             wb_size_name=size_name,
+            is_ozon_card_price=(
+                result.is_ozon_card_price if marketplace is Marketplace.ozon else None
+            ),
         ),
         reply_markup=cancel_keyboard(),
         parse_mode=None,

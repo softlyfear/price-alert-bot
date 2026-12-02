@@ -1,12 +1,11 @@
-"""TrackingService against a real PostgreSQL (PAB-068 AC8, live-database part).
+"""TrackingService against isolated file-backed SQLite.
 
 The SAVEPOINT-per-insert design only means something on a real database:
 whether the transaction stays usable after a caught ``IntegrityError`` and
 whether the constraints really fire cannot be shown on mocks. Isolation comes
-from the ``db_session`` fixture (``tests/integration/conftest.py``): every
-test runs in an outer transaction that is rolled back afterwards.
+from the ``db_session`` fixture (``tests/integration/conftest.py``).
 
-The WB client is replaced by a recording factory: these tests are about the
+The marketplace client is replaced by a recording factory: these tests are about the
 database, and the marketplace boundary is covered by the client's own tests.
 """
 
@@ -26,6 +25,7 @@ import pytest
 from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy import text
+from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -55,12 +55,13 @@ _articles = itertools.count(5_000_001)
 
 
 class _CountingClient(BaseMarketplaceClient):
-    def __init__(self) -> None:
+    def __init__(self, result: MarketplaceProductData | None = None) -> None:
         self.fetches = 0
+        self.result = result or MarketplaceProductData(name="Live item", price=15_000)
 
     async def get_product_data(self, article: int) -> MarketplaceProductData:
         self.fetches += 1
-        return MarketplaceProductData(name="Live item", price=15_000)
+        return self.result
 
 
 def _service(
@@ -161,6 +162,72 @@ async def test_second_threshold_reuses_product_without_overwriting_it(
         await db_session.execute(select(Product).where(Product.id == first.product_id))
     ).scalar_one()
     assert (product.product_name, product.current_price) == ("First", 15_000)
+
+
+@pytest.mark.parametrize(
+    ("is_card", "preview_price"),
+    [(True, 47_100), (False, 49_500)],
+    ids=["card-price", "regular-price"],
+)
+async def test_ozon_preview_and_reusing_the_product_keep_both_stored_prices(
+    db_session: AsyncSession, is_card: bool, preview_price: int
+) -> None:
+    tg, article = next(_tg_ids), next(_articles)
+    observed_at = datetime(2026, 12, 1, 10, tzinfo=UTC)
+    client = _CountingClient(
+        MarketplaceProductData(
+            name="Fresh Ozon item", price=preview_price, is_ozon_card_price=is_card
+        )
+    )
+    marketplace = Marketplace.ozon
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: pytest.fail(str(request.url)))
+    ) as http:
+        service = TrackingService(
+            db_session, http, lambda _marketplace, _http: client, 50
+        )
+        first = await service.add_tracking(
+            tg,
+            marketplace,
+            article,
+            "Saved Ozon item",
+            50_000,
+            40_000,
+            price_fetched_at=observed_at,
+        )
+        await db_session.execute(
+            update(Product)
+            .where(Product.id == first.product_id)
+            .values(previous_price=52_000)
+        )
+        await db_session.commit()
+        stored = select(Product.current_price, Product.previous_price).where(
+            Product.id == first.product_id
+        )
+
+        assert (await db_session.execute(stored)).one() == (50_000, 52_000)
+        result = await service.preview(tg, marketplace, article)
+        assert isinstance(result, MarketplaceProductData)
+        assert (result.price, result.is_ozon_card_price) == (preview_price, is_card)
+        assert (await db_session.execute(stored)).one() == (50_000, 52_000)
+        assert await _counts_for_user(db_session, tg) == (1, 1)
+        await db_session.commit()
+
+        extra = await service.add_tracking(
+            tg,
+            marketplace,
+            article,
+            result.name,
+            result.price,
+            45_000,
+            price_fetched_at=observed_at,
+        )
+        await db_session.commit()
+
+        assert extra.product_id == first.product_id
+        assert await _counts_for_user(db_session, tg) == (1, 2)
+        assert (await db_session.execute(stored)).one() == (50_000, 52_000)
+        assert client.fetches == 1
 
 
 async def test_duplicate_alert_raises_and_the_transaction_stays_usable(

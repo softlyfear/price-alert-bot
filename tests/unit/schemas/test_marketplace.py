@@ -205,8 +205,34 @@ def test_marketplace_product_data_accepts_valid_payload() -> None:
     """Pre-existing model, untouched by this ticket - covered here only
     because the coverage gate (AC8) scopes the whole file."""
     product = MarketplaceProductData(name="Kettle", price=199900)
+    assert product.is_ozon_card_price is False
     assert product.name == "Kettle"
     assert product.price == 199900
+
+
+@pytest.mark.parametrize("source", [False, True])
+def test_marketplace_product_data_keeps_explicit_card_price_source(
+    source: bool,
+) -> None:
+    product = MarketplaceProductData(
+        name="Kettle", price=199900, is_ozon_card_price=source
+    )
+
+    assert product.is_ozon_card_price is source
+
+
+@pytest.mark.parametrize("source", ["false", 1, None])
+def test_marketplace_product_data_rejects_non_boolean_price_source(
+    source: object,
+) -> None:
+    with pytest.raises(ValidationError) as exc:
+        MarketplaceProductData.model_validate(
+            {"name": "Kettle", "price": 199900, "is_ozon_card_price": source}
+        )
+
+    assert [(e["loc"], e["type"]) for e in exc.value.errors()] == [
+        (("is_ozon_card_price",), "bool_type")
+    ]
 
 
 def test_marketplace_product_data_rejects_extra_field() -> None:

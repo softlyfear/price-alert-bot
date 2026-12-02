@@ -193,7 +193,9 @@ async def test_success_on_fixture_returns_name_and_the_card_price(
     471 is tracked; `price` instead of `cardPrice` would give 49500."""
     run = await _run(_ok(fixture_bytes))
 
-    assert run.result == MarketplaceProductData(name=_NAME, price=_CARD_PRICE_KOPECKS)
+    assert run.result == MarketplaceProductData(
+        name=_NAME, price=_CARD_PRICE_KOPECKS, is_ozon_card_price=True
+    )
     assert run.records == []
     assert len(run.session.requests) == 1
     assert run.access.invalidated == []
@@ -313,7 +315,9 @@ async def test_refusal_then_200_returns_data_with_the_new_access(
     issues access 2 after `invalidate`), the first one those of access 1."""
     run = await _run(_status_only(first), _ok(fixture_bytes))
 
-    assert run.result == MarketplaceProductData(name=_NAME, price=_CARD_PRICE_KOPECKS)
+    assert run.result == MarketplaceProductData(
+        name=_NAME, price=_CARD_PRICE_KOPECKS, is_ozon_card_price=True
+    )
     assert [r[2] for r in run.session.requests] == [make_access(1), make_access(2)]
     assert run.access.invalidated == [make_access(1)]
     assert run.access.get_calls == 2
@@ -578,7 +582,9 @@ async def test_title_length_boundary_2_to_150(title: str, ok: bool) -> None:
     result, _ = await _fetch(_ok(_with_title(title)))
 
     if ok:
-        assert result == MarketplaceProductData(name=title, price=_CARD_PRICE_KOPECKS)
+        assert result == MarketplaceProductData(
+            name=title, price=_CARD_PRICE_KOPECKS, is_ozon_card_price=True
+        )
     else:
         assert isinstance(result, MarketplaceFetchFailure)
         assert result.reason is FetchFailureReason.bad_payload
@@ -611,7 +617,18 @@ async def test_without_a_usable_card_price_the_regular_price_is_tracked(
 
     result, _ = await _fetch(_ok(_body(edit)))
 
-    assert result == MarketplaceProductData(name=_NAME, price=_PRICE_KOPECKS)
+    assert result == MarketplaceProductData(
+        name=_NAME, price=_PRICE_KOPECKS, is_ozon_card_price=False
+    )
+
+
+@pytest.mark.asyncio
+async def test_equal_card_and_regular_prices_keep_the_card_source() -> None:
+    result, _ = await _fetch(_ok(_with_card_price("495\u2009₽")))
+
+    assert result == MarketplaceProductData(
+        name=_NAME, price=49_500, is_ozon_card_price=True
+    )
 
 
 @pytest.mark.asyncio
@@ -624,7 +641,9 @@ async def test_unknown_extra_widgets_and_keys_do_not_break_parsing() -> None:
 
     result, _ = await _fetch(_ok(_body(edit)))
 
-    assert result == MarketplaceProductData(name=_NAME, price=_CARD_PRICE_KOPECKS)
+    assert result == MarketplaceProductData(
+        name=_NAME, price=_CARD_PRICE_KOPECKS, is_ozon_card_price=True
+    )
 
 
 @pytest.mark.asyncio
@@ -773,7 +792,10 @@ def response_case(
     if request.param == "priced":
         stock_states[_STOCK_PRICE] = _AVAILABLE_PRICE
         return _ResponseCase(
-            stock_states, MarketplaceProductData(name=_STOCK_NAME, price=59_900)
+            stock_states,
+            MarketplaceProductData(
+                name=_STOCK_NAME, price=59_900, is_ozon_card_price=True
+            ),
         )
     if request.param == "stock-with-false":
         stock_states[_STOCK_PRICE] = _UNAVAILABLE_PRICE
@@ -1106,15 +1128,15 @@ async def test_false_availability_needs_a_confirmed_subscription(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("card_price", "expected"),
+    ("card_price", "expected", "is_card"),
     [
-        pytest.param("599\u2009₽", 59_900, id="card"),
-        pytest.param(None, 65_900, id="regular-if-card-absent"),
-        pytest.param("по запросу", 65_900, id="regular-if-card-unusable"),
+        pytest.param("599\u2009₽", 59_900, True, id="card"),
+        pytest.param(None, 65_900, False, id="regular-if-card-absent"),
+        pytest.param("по запросу", 65_900, False, id="regular-if-card-unusable"),
     ],
 )
 async def test_available_price_takes_priority_over_confirmed_subscription(
-    stock_states: dict[str, str], card_price: str | None, expected: int
+    stock_states: dict[str, str], card_price: str | None, expected: int, is_card: bool
 ) -> None:
     price: dict[str, bool | str] = {"isAvailable": True, "price": "659\u2009₽"}
     if card_price is not None:
@@ -1122,7 +1144,9 @@ async def test_available_price_takes_priority_over_confirmed_subscription(
     stock_states[_STOCK_PRICE] = json.dumps(price)
     run = await _run_stock(_stock_body(stock_states))
 
-    assert run.result == MarketplaceProductData(name=_STOCK_NAME, price=expected)
+    assert run.result == MarketplaceProductData(
+        name=_STOCK_NAME, price=expected, is_ozon_card_price=is_card
+    )
 
 
 @pytest.mark.asyncio
@@ -1432,7 +1456,9 @@ async def test_repeated_full_cart_key_does_not_discard_available_price(
         _stock_body_with_repeated_cart(stock_states, first, second)
     )
 
-    assert repeated.result == MarketplaceProductData(name=_STOCK_NAME, price=59_900)
+    assert repeated.result == MarketplaceProductData(
+        name=_STOCK_NAME, price=59_900, is_ozon_card_price=True
+    )
     assert repeated.records == []
 
 
@@ -1449,7 +1475,9 @@ async def test_conflicting_distinct_cart_keys_do_not_discard_available_price(
 
     run = await _run_stock(_stock_body(stock_states))
 
-    assert run.result == MarketplaceProductData(name=_STOCK_NAME, price=59_900)
+    assert run.result == MarketplaceProductData(
+        name=_STOCK_NAME, price=59_900, is_ozon_card_price=True
+    )
     assert run.records == []
 
 

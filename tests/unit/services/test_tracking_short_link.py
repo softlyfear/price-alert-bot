@@ -424,7 +424,9 @@ async def test_search_redirect_previews_only_the_canonical_product(
         result = await _preview_new_short_link(service)
 
     assert result == MarketplaceProductData(
-        name="Лонгслив тельняшка длинный рукав 1 шт", price=47_100
+        name="Лонгслив тельняшка длинный рукав 1 шт",
+        price=47_100,
+        is_ozon_card_price=True,
     )
     assert transport.requests == [_EXPAND_REQUEST, _PREVIEW_REQUEST]
     assert transport.access.get_calls == 1
