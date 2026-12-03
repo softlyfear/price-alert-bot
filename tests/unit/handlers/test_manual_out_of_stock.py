@@ -28,7 +28,7 @@ pytestmark = pytest.mark.asyncio
 _MARK = datetime(2026, 10, 21, 12, 0, 0, 123456, tzinfo=UTC)
 _MARK_DATA = "pmark:5"
 _UNDO_DATA = "punmark:5:63928180800123456"
-_STATUS = "Нет в наличии · отмечено вами"
+_STATUS = "Нет в наличии"
 
 
 def _marked(marketplace: Marketplace = Marketplace.wb) -> ProductCard:
@@ -112,7 +112,7 @@ async def test_mark_fallback_sends_current_card_and_answers_once(
     await card_dialog.press(_MARK_DATA, accessible=delivery != "inaccessible")
 
     assert len(card_dialog.sent) == 1
-    assert _STATUS in card_dialog.sent[0].text
+    assert _STATUS in card_dialog.sent[0].text.splitlines()
     assert rows(card_dialog.sent[0])[1] == [("Снять отметку", _UNDO_DATA)]
     assert _answers(card_dialog) == [(None, None)]
     card_service.mark_product_out_of_stock.assert_awaited_once_with(_USER, 5)
@@ -169,7 +169,7 @@ async def test_stale_undo_redraws_the_still_active_new_mark(
         _USER, 5, marked_at=_MARK.replace(microsecond=123455)
     )
     assert rows(card_dialog.outcome)[1] == [("Снять отметку", _UNDO_DATA)]
-    assert _STATUS in (card_dialog.outcome.text or "")
+    assert _STATUS in (card_dialog.outcome.text or "").splitlines()
     assert _answers(card_dialog) == [(None, None)]
 
 

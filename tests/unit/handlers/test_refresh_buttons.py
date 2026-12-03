@@ -802,7 +802,7 @@ async def test_marked_card_refresh_still_reports_actual_marketplace_failure(
         "Ozon заблокировал запрос: он защищается от автоматических обращений. "
         "Показана прежняя цена."
     )
-    assert "Нет в наличии · отмечено вами" in text.splitlines()
+    assert "Нет в наличии" in text.splitlines()
     assert any(
         label == "Снять отметку"
         for row in rows(card_dialog.edits[1])

@@ -116,7 +116,7 @@ def test_manually_marked_card_does_not_invent_zero_price_or_date(
     )
     assert shown.splitlines()[3:5] == [
         expected_price,
-        "Нет в наличии · отмечено вами",
+        "Нет в наличии",
     ]
 
 
